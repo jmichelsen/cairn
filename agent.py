@@ -239,13 +239,19 @@ def _reap_detached():
         ok = rc == 0
         tail = _tail(out, 4096).strip()[-1600:]
         if ok:   # credit each dataset's freshness from the on-drive stamp the script wrote
+            stamps = []
             for ds in rec.get("datasets", []):
                 try:
                     ts = int(open(ds["stamp"]).read().strip())
                 except (OSError, ValueError):
                     ts = now
+                stamps.append(ts)
                 api_call("POST", "/api/v1/backup/agent/removable-links",
                          {"agent": NAME, "removable": rec.get("removable"), "op": "stamp", "dataset": ds["name"], "ts": ts})
+            # Remember the sync on the host too: the card's date when the drive is unplugged comes from this
+            # file, and a collection cycle that still sees the drive mounted may never run before it's pulled.
+            if stamps and rec.get("removable"):
+                C.removable_write_state({"name": rec["removable"]}, last_backup_ts=max(stamps))
         api_call("POST", f"/api/v1/backup/intents/{iid}/result",
                  {"ok": ok, "output": (tail or ("rc=" + str(rc)))[-1800:], "dryrun": False})
         _cleanup_job(rec); _jobs_del(iid)

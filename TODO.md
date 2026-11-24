@@ -2,7 +2,7 @@
 
 ## Next
 
-- [ ] **Bug (2026-11-23): a removable drive can forget its last sync, so its plug-me-in reminder never
+- [x] **Fixed 2026-11-23** (`_reap_detached` writes the host state file on success; test added). Bug: a removable drive can forget its last sync, so its plug-me-in reminder never
       starts.** A cairn sync writes `.cairn-lastbackup` on the drive and posts per-dataset stamps to the API
       (`removable_links`, the scorecard), but the card's date when unplugged comes only from the host file
       `~/.local/state/cairn/removable-<name>.json`, written by a collection cycle that sees the drive still

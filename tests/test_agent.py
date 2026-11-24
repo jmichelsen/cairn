@@ -71,6 +71,22 @@ def test_reap_reports_and_stamps_when_done(monkeypatch, tmp_path):
     assert not out.exists() and not done.exists()   # files cleaned up
 
 
+def test_reap_remembers_sync_for_unplugged_card(monkeypatch, tmp_path):
+    """Drive unplugged right after the sync, before any collection cycle saw it mounted: the host state file
+    must already hold the sync time, so the card has a date (and the plug-me-in nudge) instead of 'never'."""
+    _capture(monkeypatch, tmp_path)
+    out = tmp_path / "job-4.out"; out.write_text("ok\n")
+    done = tmp_path / "job-4.done"; done.write_text("0\n")
+    s1 = tmp_path / "s1"; s1.write_text("1700000000")
+    s2 = tmp_path / "s2"; s2.write_text("1700000500")
+    agent._jobs_add(4, {"removable": "seagate", "out": str(out), "done": str(done), "started": 1,
+                        "datasets": [{"name": "a", "stamp": str(s1)}, {"name": "b", "stamp": str(s2)}]})
+    assert agent.C._removable_last_backup({"name": "seagate"}, {"mounted": False, "mount": None}) is None
+    agent._reap_detached()
+    pr = {"mounted": False, "mount": None}   # detached
+    assert agent.C._removable_last_backup({"name": "seagate"}, pr) == 1700000500
+
+
 def test_reap_reports_failure_on_nonzero_rc(monkeypatch, tmp_path):
     posts = _capture(monkeypatch, tmp_path)
     out = tmp_path / "job-3.out"; out.write_text("rsync: error\n")
