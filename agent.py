@@ -24,6 +24,7 @@ HOSTNAME = socket.gethostname().split(".")[0]   # source-server namespace for ca
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "phase1"))
 import collector as C            # adapter library: collect_all, build_command, run, STATUS_COLS
+import drill as D                # restore drill: read files back from a copy and compare (read-only)
 try:
     import yaml
 except ImportError:
@@ -59,6 +60,13 @@ DIRTREE_CAP          = int(_e("CAIRN_DIRTREE_CAP", "20000"))
 VERS_SCAN_CAP        = int(_e("CAIRN_VERS_SCAN_CAP", "6000"))
 VERS_SHOW_CAP        = int(_e("CAIRN_VERS_SHOW_CAP", "1200"))
 VERS_BUDGET          = int(_e("CAIRN_VERS_BUDGET", "300"))
+
+# Restore drill (phase1/drill.py). The API says which copies are due (about monthly); a ZFS copy is
+# drilled in the off-peak window above, a removable drive whenever it is plugged in.
+#   DRILL      0 switches the scheduled drill off on this agent (the dashboard button still works).
+#   DRILL_MAX  copies drilled per loop, so the reads are spread out.
+DRILL                = _e("CAIRN_DRILL", "1").strip().lower() not in ("0", "off", "no", "false")
+DRILL_MAX            = int(_e("CAIRN_DRILL_MAX", "2"))
 
 def _in_walk_window():
     """True if now (agent-local time) is inside RECOVER_WALK_HOURS. Supports a wrapping window (22-6)."""
@@ -302,6 +310,25 @@ def do_execute(cfg):
                      {"ok": dok, "output": (f"folders: {dcount}" if dok else (derr or "dirtree failed"))})
             print(f"  intent {iid} {target} recover-dirtree -> {'ok' if dok else 'FAIL'} ({dcount})")
             continue
+        if action == "restore-drill":
+            # read a few random files back from this card's copy (or copies) and compare them with the
+            # source. Read-only; a dry-run only says what it would read.
+            if t.get("type") not in ("zfs-repl", "removable"):
+                api_call("POST", f"/api/v1/backup/intents/{iid}/result",
+                         {"ok": False, "output": "restore-drill needs a zfs-repl or removable target"}); continue
+            if DRYRUN or opts.get("dryrun"):
+                what = (f"the copy {t.get('dest')}" if t.get("type") == "zfs-repl"
+                        else f"each linked dataset folder on {t['name']}")
+                api_call("POST", f"/api/v1/backup/intents/{iid}/result",
+                         {"ok": True, "dryrun": True,
+                          "output": f"[DRY-RUN] would restore {D.FILES} random files from {what} into scratch "
+                                    "space, compare them with the source and delete them. Reads only."})
+                print(f"  intent {iid} {target} restore-drill [dry]"); continue
+            results = _drill_target(cfg, t, opts, manual=True)
+            lines = [D.describe(res, label) for label, res in results] or ["no dataset is linked to this drive"]
+            ok = bool(results) and all(res.get("status") == "pass" for _, res in results)
+            api_call("POST", f"/api/v1/backup/intents/{iid}/result", {"ok": ok, "output": "\n".join(lines)[-1800:]})
+            print(f"  intent {iid} {target} restore-drill -> {'ok' if ok else 'FAIL'}"); continue
         if action == "pool-accept":
             # store the pool's CURRENT error state as its accepted baseline (agent-side state file):
             # known permanent errors stop alerting, anything above them still does. No privilege needed.
@@ -647,6 +674,84 @@ def do_recovery_walk(cfg):
             walked += 1
     return walked
 
+def _post_drill(kind, target, result, dataset=None, manual=False):
+    body = {"agent": NAME, "kind": kind, "target": target, "result": result}
+    if dataset:
+        body["dataset"] = dataset
+    if manual:
+        body["manual"] = True
+    api_call("POST", "/api/v1/backup/agent/drill", body)
+
+def _drill_target(cfg, t, opts=None, manual=False):
+    """Drill every copy behind one card and post each result: a zfs-repl target's destination, or each
+    confirmed dataset folder on a removable drive (opts.dataset picks one). Paths come from this
+    agent's own targets.yaml; a drive folder comes from the API and is confined to the drive.
+    Returns [(copy label, result)]."""
+    opts = opts or {}; avoid = D.config_avoid(cfg); out = []
+    if t.get("type") == "zfs-repl":
+        res = D.drill_zfs(t, avoid)
+        _post_drill("zfs", t["name"], res, manual=manual)
+        return [(t.get("dest") or t["name"], res)]
+    lr = api_call("GET", f"/api/v1/backup/agent/removable-links?agent={NAME}&removable={t['name']}") or {}
+    srcp = {d["name"]: d["path"] for d in _dataset_paths(cfg)}
+    for L in lr.get("links") or []:
+        if opts.get("dataset") and L["dataset"] != opts["dataset"]:
+            continue
+        res = D.drill_removable(t, L.get("dest_subpath"), srcp.get(L["dataset"]), avoid)
+        _post_drill("removable", t["name"], res, dataset=L["dataset"], manual=manual)
+        out.append((f"{L['dataset']} on {t['name']}", res))
+    return out
+
+def do_restore_drills(cfg):
+    """The scheduled restore drill. Asks the API which copies are due and drills up to DRILL_MAX of
+    them. A drive that is not plugged in is reported once a day at most, and drilled as soon as it
+    shows up. Returns how many copies were actually read."""
+    if not DRILL:
+        return 0
+    try:
+        due = (api_call("GET", f"/api/v1/backup/agent/drill-due?agent={NAME}") or {}).get("copies", [])
+    except urllib.error.HTTPError as e:
+        if e.code == 404:           # a control plane from before the drill: nothing to do
+            return 0
+        raise
+    if not due:
+        return 0
+    tmap = {t["name"]: t for t in cfg.get("targets", [])}
+    now = time.time(); ran = 0; avoid = None; srcp = None
+    for job in due:
+        if ran >= DRILL_MAX:
+            break
+        t = tmap.get(job.get("target")); kind = job.get("kind")
+        may_retry = now >= (job.get("retry_ts") or 0)
+        if not t:
+            continue
+        if kind == "zfs" and t.get("type") == "zfs-repl":
+            if not may_retry or not _in_walk_window():
+                continue
+            avoid = D.config_avoid(cfg) if avoid is None else avoid
+            res = D.drill_zfs(t, avoid)
+            _post_drill("zfs", t["name"], res)
+            label = t.get("dest")
+        elif kind == "removable" and t.get("type") == "removable":
+            pr = C.removable_probe(t)
+            here = pr["attached"] and pr["mounted"]
+            # not here: say so once a day. Here: go now if the last word was "unreachable" (it has just
+            # been plugged in), otherwise wait out the retry like any other copy.
+            if not may_retry and not (here and job.get("last_status") == "unreachable"):
+                continue
+            if srcp is None:
+                srcp = {d["name"]: d["path"] for d in _dataset_paths(cfg)}
+            avoid = D.config_avoid(cfg) if avoid is None else avoid
+            res = D.drill_removable(t, job.get("dest_subpath"), srcp.get(job.get("dataset")), avoid)
+            _post_drill("removable", t["name"], res, dataset=job.get("dataset"))
+            label = f"{job.get('dataset')} on {t['name']}"
+        else:
+            continue
+        print(f"  restore drill {t['name']}: {D.describe(res, label)}")
+        if res.get("status") in ("pass", "mismatch"):
+            ran += 1
+    return ran
+
 def _start_mdns():
     """Advertise the LOCAL API on the LAN via mDNS so clients (the Android app) discover it instantly,
     instead of subnet-scanning. Opt-in with CAIRN_MDNS=1 (set ONLY on the agent co-located with the API
@@ -725,6 +830,12 @@ def main():
                     print(f"recovery: refreshed {w} manifest(s)")
             except Exception as e:
                 print(f"recovery walk failed: {e}")
+            try:
+                n = do_restore_drills(cfg)
+                if n:
+                    print(f"restore drill: read back {n} cop{'y' if n == 1 else 'ies'}")
+            except Exception as e:
+                print(f"restore drill failed: {e}")
         if once:
             break
         time.sleep(INTERVAL)

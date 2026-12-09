@@ -21,6 +21,8 @@ COLUMNS = {
     "removable_links": {"id", "agent", "removable", "dataset", "dest_subpath", "confirmed", "score",
                         "last_backup_ts", "meta_json", "verify_method", "verify_ts", "excludes", "mirror", "allow_plaintext",
                         "updated_ts"},
+    "restore_drills": {"id", "agent", "dataset", "copy", "kind", "target", "status", "files", "bytes",
+                       "detail_json", "ts", "seen_ts"},
     "smart_daily": {"serial", "day", "model", "temp_min", "temp_max", "realloc", "pending", "offline_unc", "crc",
                     "rpt_unc", "cmd_timeout", "spin_retry", "media_errors", "pct_used", "available_spare",
                     "power_on_hours", "source"},
