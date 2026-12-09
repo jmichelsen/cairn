@@ -775,3 +775,44 @@ def test_preview_is_scoped_to_the_named_agent():
     _seed_local("PrevS7", "vault/PrevS7", "vaultS7d")
     assert "vault/PrevS7" in api.preview_action("PrevS7", "snapshot", agent="vaultS7d")["cmd"]
     assert "tank/PrevS7" in api.preview_action("PrevS7", "snapshot", agent="homeS7d")["cmd"]
+
+
+# ---- S4 (2026-12-08 review): reports are stamped with the server's clock -------------------------
+def _report_as(agent, statuses, ts):
+    import asyncio
+    body = json.dumps({"agent": agent, "ts": ts, "statuses": statuses}).encode()
+    return asyncio.run(api.report(_req("/api/v1/backup/report", "POST", {}, body)))
+
+
+def test_future_dated_report_neither_prunes_others_nor_postdates_itself():
+    other = _seed_local("keepS4", "tank/keepS4", "otherS4")
+    with api.db() as conn:   # a row 30 days old: well inside the 90-day window
+        conn.execute("INSERT INTO status(ts,target_id,severity) VALUES(?,?, 'OK')",
+                     (int(time.time()) - 30 * api.DAY, other))
+        conn.commit()
+    before = time.time()
+    _report_as("skewS4", [{"name": "s4pool", "type": "pool", "severity": "OK"}],
+               int(time.time()) + 4 * 365 * api.DAY)
+    with api.db() as conn:
+        n = conn.execute("SELECT COUNT(*) FROM status WHERE target_id=? AND ts > 1", (other,)).fetchone()[0]
+        last = conn.execute("SELECT last_report_ts FROM agents WHERE name='skewS4'").fetchone()[0]
+        row_ts = conn.execute("SELECT s.ts FROM status s JOIN targets t ON t.id=s.target_id "
+                              "WHERE t.name='s4pool' AND t.agent='skewS4'").fetchone()[0]
+    assert n == 1                                   # the other agent's history survived
+    assert before - 1 <= last <= time.time() + 1    # seen now, not in four years
+    assert before - 1 <= row_ts <= time.time() + 1
+
+
+def test_report_prunes_only_its_own_agents_old_rows():
+    mine = _seed_local("oldmineS4", "tank/oldmineS4", "pruneS4")
+    theirs = _seed_local("oldtheirsS4", "tank/oldtheirsS4", "elseS4")
+    old = int(time.time()) - 100 * api.DAY
+    with api.db() as conn:
+        for tid in (mine, theirs):
+            conn.execute("INSERT INTO status(ts,target_id,severity) VALUES(?,?, 'OK')", (old, tid))
+        conn.commit()
+    _report_as("pruneS4", [{"name": "oldmineS4", "type": "zfs-local", "severity": "OK"}], 0)
+    with api.db() as conn:
+        def has_old(tid):
+            return conn.execute("SELECT 1 FROM status WHERE target_id=? AND ts=?", (tid, old)).fetchone()
+        assert has_old(mine) is None and has_old(theirs) is not None

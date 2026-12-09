@@ -1519,7 +1519,15 @@ async def report(request: Request):
     payload = await _json(request)
     agent = payload.get("agent", "unknown")
     _own(request, agent)
-    now = int(payload.get("ts") or time.time())
+    # The server's clock, never the report's: a future `ts` (a wrong clock on the vault, or a forged
+    # report) used to prune every agent's history and leave the sender "seen" years ahead, never stale.
+    now = int(time.time())
+    try:
+        skew = int(payload.get("ts") or now) - now
+    except (TypeError, ValueError):
+        skew = 0
+    if abs(skew) > 300:
+        print(f"[report] agent {agent!r} clock is {skew:+d}s off the server's; using the server's", flush=True)
     can_exec = 1 if payload.get("can_execute") else 0
     interval = int(payload.get("interval") or 0) or None   # agent's own poll cadence (for staleness)
     version = (payload.get("version") or "").strip() or None   # agent's running cairn version
@@ -1597,7 +1605,8 @@ async def report(request: Request):
         # still reports them - otherwise the upsert above would re-enable them every cycle.
         conn.execute("UPDATE targets SET enabled=0 WHERE id IN "
                      "(SELECT t.id FROM targets t JOIN target_retired r ON t.agent=r.agent AND t.name=r.name)")
-        conn.execute("DELETE FROM status WHERE ts < ?", (now - 90 * DAY,))
+        conn.execute("DELETE FROM status WHERE ts < ? AND target_id IN (SELECT id FROM targets WHERE agent=?)",
+                     (now - 90 * DAY, agent))   # this agent's history only
         # One-shot self-update signal: if an operator pressed Update for this agent, tell it once (in
         # this response) and clear the flag so it doesn't loop.
         row = conn.execute("SELECT update_requested FROM agents WHERE name=?", (agent,)).fetchone()
