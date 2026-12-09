@@ -58,7 +58,8 @@ import hashlib as _hashlib, secrets as _secrets
 AGENT_PATHS = ("/api/v1/backup/report", "/api/v1/backup/intents",
                "/api/v1/backup/agent/")  # agent-only: report, intents/{id}/result, recovery walk push/due
 ADMIN_ONLY_PATHS = ("/api/v1/backup/tokens", "/api/v1/backup/pair", "/pair",
-                    "/api/v1/backup/log", "/log")   # the debug log shows every account's actions
+                    "/api/v1/backup/log", "/log",   # the debug log shows every account's actions
+                    "/api/v1/backup/recovery-manifest")   # deleted-file and version lists: file names
 EVENT_PATHS = ("/api/v1/backup/events",)   # crash reports and failed requests: any signed-in client  # sensitive even on GET - never for a viewer
 # A dedicated, single-purpose secret CI uses to push pipeline status to /api/v1/ci/status. Scoped to
 # ONLY that route (compared in-handler), so it can set a badge but do nothing else - safe to hand to
@@ -89,14 +90,67 @@ def _pw_verify(pw, stored):
     except Exception:
         return False
 
+_PW_DUMMY = _pw_hash("not a real password")   # hashed for an unknown user, so it costs the same time
+
 def _verify_user(username, password):
-    """Return the account's role if username+password check out (and the account is active), else None."""
+    """Return the account's role if username+password check out (and the account is active), else None.
+    An unknown username still runs one hash, so the time taken does not tell names apart."""
     if not username or not password:
         return None
     with db() as c:
         r = c.execute("SELECT pass_hash,role FROM users WHERE username=? AND active=1",
                       (username,)).fetchone()
-    return r["role"] if (r and _pw_verify(password, r["pass_hash"])) else None
+    ok = _pw_verify(password, r["pass_hash"] if r else _PW_DUMMY)
+    return r["role"] if (r and ok) else None
+
+# Password guessing backoff (in memory: a restart forgets it, which only ever errs toward letting a
+# real user in). Failures within LOGIN_WINDOW are counted per username and per client address; past
+# the free tries each further failure doubles the wait, capped at LOGIN_MAX_WAIT.
+LOGIN_WINDOW = 15 * 60
+LOGIN_FREE_USER, LOGIN_FREE_IP = 5, 20
+LOGIN_MAX_WAIT = 15 * 60
+_login_fails = {}   # key -> [count, first_ts, last_ts]
+
+def _client_ip(request):
+    return (request.headers.get("cf-connecting-ip") or request.headers.get("x-real-ip")
+            or (request.client.host if request.client else "") or "?").strip()
+
+def _login_keys(request, username):
+    keys = [("ip", _client_ip(request), LOGIN_FREE_IP)]
+    if username:
+        keys.append(("user", username.lower(), LOGIN_FREE_USER))
+    return keys
+
+def _login_wait(keys, now=None):
+    """Seconds this sign-in must still wait (0 = go ahead)."""
+    now = now or time.time()
+    wait = 0
+    for kind, val, free in keys:
+        f = _login_fails.get((kind, val))
+        if not f:
+            continue
+        if now - f[1] > LOGIN_WINDOW and now - f[2] > LOGIN_MAX_WAIT:
+            _login_fails.pop((kind, val), None)
+            continue
+        if f[0] >= free:
+            wait = max(wait, f[2] + min(LOGIN_MAX_WAIT, 2 ** (f[0] - free + 1)) - now)
+    return max(0, wait)
+
+def _login_failed(keys, now=None):
+    now = now or time.time()
+    if len(_login_fails) > 10000:   # bound the memory a spray of addresses can take
+        _login_fails.clear()
+    for kind, val, _free in keys:
+        f = _login_fails.get((kind, val))
+        if not f or (now - f[1] > LOGIN_WINDOW and now - f[2] > LOGIN_MAX_WAIT):
+            _login_fails[(kind, val)] = [1, now, now]
+        else:
+            f[0] += 1; f[2] = now
+
+def _login_ok(keys):
+    for kind, val, _free in keys:
+        if kind == "user":
+            _login_fails.pop((kind, val), None)
 
 def _mint_session(role, username):
     """Issue a short-lived session token for a password login (its role copied from the account),
@@ -130,19 +184,31 @@ def _seed_tokens():
         print("[auth] CAIRN_API_TOKEN is no longer used as the admin token; set CAIRN_ADMIN_TOKEN",
               flush=True)
     if adm:
-        seeds.append((_hash(adm), "admin", "bootstrap-admin"))
+        seeds.append((_hash(adm), "admin", "bootstrap-admin", None))
+    # CAIRN_AGENT_TOKENS entries are `agentname:token` (bound: that token can only act as that agent,
+    # like an enrolled one) or a bare `token` (unbound: it can act as any agent; kept for old configs).
+    unbound = 0
     for i, t in enumerate(x.strip() for x in os.environ.get("CAIRN_AGENT_TOKENS", "").split(",") if x.strip()):
-        seeds.append((_hash(t), "agent", f"env-agent-{i}"))
+        name, _sep, tok = t.rpartition(":")
+        name = name.strip() or None
+        unbound += name is None
+        seeds.append((_hash(tok.strip()), "agent", f"env-agent-{i}", name))
+    if unbound:
+        print(f"[auth] {unbound} CAIRN_AGENT_TOKENS entr{'y is' if unbound == 1 else 'ies are'} not bound to an "
+              "agent and can report as any agent; write them as agentname:token, or enroll the agents",
+              flush=True)
     with db() as c:
-        for h, role, label in seeds:
+        for h, role, label, parent in seeds:
             kind = "admin" if role == "admin" else "access"   # env agent tokens are static access
             old = c.execute("SELECT hash FROM auth_tokens WHERE label=?", (label,)).fetchone()
             if old and old[0] != h:
                 c.execute("DELETE FROM auth_tokens WHERE label=?", (label,))
                 print(f"[auth] env token {label} changed: the previous secret is revoked", flush=True)
-            c.execute("INSERT OR IGNORE INTO auth_tokens(hash,role,kind,label,created_ts,active) "
-                      "VALUES(?,?,?,?,?,1)", (h, role, kind, label, now))
-        keep = [lbl for _, _, lbl in seeds if lbl.startswith("env-agent-")]
+            c.execute("INSERT OR IGNORE INTO auth_tokens(hash,role,kind,label,parent,created_ts,active) "
+                      "VALUES(?,?,?,?,?,?,1)", (h, role, kind, label, parent, now))
+            if role == "agent":   # the binding follows the env, like the secret does
+                c.execute("UPDATE auth_tokens SET parent=? WHERE label=?", (parent, label))
+        keep = [lbl for _, _, lbl, _ in seeds if lbl.startswith("env-agent-")]
         c.execute("UPDATE auth_tokens SET active=0 WHERE label LIKE 'env-agent-%' AND active=1"
                   + (f" AND label NOT IN ({','.join('?' * len(keep))})" if keep else ""), keep)
         c.commit()
@@ -193,6 +259,14 @@ def _own(request, name):
     bound = getattr(request.state, "agent_bound", None)
     if bound and name != bound:
         raise HTTPException(403, f"this token belongs to agent '{bound}'")
+
+def _target_by_name(conn, name, agent=None, cols="id"):
+    """The target row for `name`, scoped to `agent` when one is given (targets are unique per (agent,
+    name); a replication pair shares its name). Without an agent, the old name-only pick."""
+    if agent:
+        return conn.execute(f"SELECT {cols} FROM targets WHERE name=? AND agent=?", (name, agent)).fetchone()
+    return conn.execute(f"SELECT {cols} FROM targets WHERE name=? ORDER BY (agent IS NULL), id LIMIT 1",
+                        (name,)).fetchone()
 
 def _whoami(request):
     """The signed-in identity for audit trails: the username for a password session (stored in the
@@ -249,6 +323,49 @@ async def auth_gate(request: Request, call_next):
     return JSONResponse({"detail": "unauthorized" if role is None else "forbidden (read-only account)"},
                         status_code=401 if role is None else 403)
 
+def _edge_scheme(request):
+    """The scheme the browser used, as Cloudflare saw it (CF-Visitor), else the proxy's
+    X-Forwarded-Proto, else the connection's own. Behind the proxy the connection is always http, so
+    the cookie's Secure flag and HSTS must come from the headers. A client can forge these, but only
+    to make its own cookie stricter or to be redirected to https, so trusting them is safe."""
+    v = request.headers.get("cf-visitor", "")
+    if v:
+        try:
+            sch = (json.loads(v) or {}).get("scheme")
+            if sch in ("http", "https"):
+                return sch
+        except (ValueError, TypeError, AttributeError):
+            pass
+    fp = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return fp if fp in ("http", "https") else request.url.scheme
+
+HSTS = "max-age=15552000"   # 180 days, this host only (no includeSubDomains: other hosts aren't ours to pin)
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",                       # action buttons must not be framed (clickjacking)
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "Referrer-Policy": "same-origin",
+}
+
+@app.middleware("http")
+async def https_and_headers(request: Request, call_next):
+    """A browser that reached the site over plain http through Cloudflare is sent to https before
+    anything is served, so a cookie is never set (or a password typed) over http. Only browser page
+    loads are redirected: an agent or script on http keeps working. Every response gets the security
+    headers, and HSTS when it went out over https."""
+    edge_http = '"scheme":"http"' in request.headers.get("cf-visitor", "").replace(" ", "")
+    if edge_http and request.method in ("GET", "HEAD") and "text/html" in request.headers.get("accept", ""):
+        host = request.headers.get("host", "")
+        if host and re.fullmatch(r"[A-Za-z0-9.-]+(:\d+)?", host):
+            q = ("?" + request.url.query) if request.url.query else ""
+            return RedirectResponse(f"https://{host}{request.url.path}{q}", status_code=301)
+    resp = await call_next(request)
+    for k, v in SECURITY_HEADERS.items():
+        resp.headers.setdefault(k, v)
+    if _edge_scheme(request) == "https":
+        resp.headers.setdefault("Strict-Transport-Security", HSTS)
+    return resp
+
 LOGIN_HTML = """<!doctype html><meta charset=utf-8><title>Cairn login</title>
 <link rel=icon href=/favicon.svg type=image/svg+xml><link rel=icon href=/favicon.ico sizes=any>
 <style>body{font:15px system-ui,sans-serif;display:grid;place-items:center;height:90vh;margin:0}
@@ -275,8 +392,11 @@ button{cursor:pointer}</style>
 </script>"""
 
 def _login_page(bad):
+    msg = ("too many sign-in attempts: wait a few minutes and try again" if bad == 2
+           else "this link no longer works: ask for a new one" if bad == 3
+           else "invalid credentials" if bad else "")
     return HTMLResponse(LOGIN_HTML.replace(
-        "{err}", "<p style='color:#c0392b;margin:.2rem 0'>invalid credentials</p>" if bad else ""))
+        "{err}", f"<p style='color:#c0392b;margin:.2rem 0'>{msg}</p>" if msg else ""))
 
 def _sign_in_cookie(cookie_tok, max_age, scheme):
     r = RedirectResponse("/", status_code=302)
@@ -368,13 +488,20 @@ def privacy():
     """PUBLIC redirect to the privacy policy for Cairn and the Android client."""
     return RedirectResponse(PRIVACY_URL, status_code=302)
 
+# Legacy share links (`/login?token=...`) put the token in proxy logs, and let any page sign a browser
+# into an account of its choosing with a plain link. New links use `/login#token=...` (see LOGIN_HTML).
+# The query form is honoured until this date (UTC, epoch seconds; 0 = never again), then refused.
+LEGACY_TOKEN_LOGIN_UNTIL = int(os.environ.get("CAIRN_LEGACY_TOKEN_LOGIN_UNTIL", "1803859200"))  # 2027-03-01 00:00 UTC
+
 @app.get("/login", response_class=HTMLResponse)
 def login_form(request: Request, bad: int = 0, token: str = ""):
-    # Legacy share links (`/login?token=...`), still honoured so links already sent keep working. New links
-    # use `/login#token=...` (see LOGIN_HTML); the query form reaches access logs, which _RedactTokens scrubs.
     if token:
+        if time.time() >= LEGACY_TOKEN_LOGIN_UNTIL:
+            return _login_page(3)
         if _lookup_role(token):
-            return _sign_in_cookie(token, 30 * DAY, request.url.scheme)
+            print("[auth] a legacy /login?token= link was used; it stops working "
+                  + time.strftime("%Y-%m-%d", time.gmtime(LEGACY_TOKEN_LOGIN_UNTIL)), flush=True)
+            return _sign_in_cookie(token, 30 * DAY, _edge_scheme(request))
         bad = 1
     return _login_page(bad)
 
@@ -385,17 +512,31 @@ async def login_submit(request: Request):
     username = form.get("username", [""])[0].strip()
     password = form.get("password", [""])[0]
     token = form.get("token", [""])[0].strip()
+    keys = _login_keys(request, username)
+    if _login_wait(keys):
+        return RedirectResponse("/login?bad=2", status_code=302)   # too many tries: no hash is run at all
     if username:  # named account -> mint a session token carrying the account's role
-        role = _verify_user(username, password)
+        import asyncio
+        role = await asyncio.to_thread(_verify_user, username, password)   # 200k rounds: off the event loop
         if role:
+            _login_ok(keys)
             applog.signed_in(username)
-            return _sign_in_cookie(_mint_session(role, username), SESSION_TTL, request.url.scheme)
+            return _sign_in_cookie(_mint_session(role, username), SESSION_TTL, _edge_scheme(request))
     elif token and _lookup_role(token):  # direct token (admin bootstrap, or a shared RO token)
-        return _sign_in_cookie(token, 30 * DAY, request.url.scheme)
+        return _sign_in_cookie(token, 30 * DAY, _edge_scheme(request))
+    _login_failed(keys)
     return RedirectResponse("/login?bad=1", status_code=302)
 
 @app.post("/logout")
-def logout():
+def logout(request: Request):
+    """Sign out ends the session on the server too: a password sign-in's session row is deleted, so a
+    copied cookie stops working. A token pasted at sign-in (an admin or share token) is not revoked:
+    it is the credential itself, and other browsers may use it."""
+    tok = request.cookies.get("bm_token", "")
+    if tok:
+        with db() as c:
+            c.execute("DELETE FROM auth_tokens WHERE hash=? AND kind='session'", (_hash(tok),))
+            c.commit()
     r = RedirectResponse("/login", status_code=302)
     r.delete_cookie("bm_token")
     return r
@@ -578,9 +719,30 @@ def _reason(r):
     return ", ".join(d.get("reasons", [])) or (r.get("last_error") or "")
 
 def _sig(sev, reason):
-    """Ack fingerprint: severity + reason with digits masked, so tick-by-tick number changes
-    (25h -> 26h) still match but a different condition or a worse severity does not."""
+    """Ack fingerprint: severity + reason with each number reduced to its digit count, so tick-by-tick
+    changes (25h -> 26h) still match but a different condition, a worse severity or a count that grows
+    by an order of magnitude ("2 checksum errors" -> "900 checksum errors") does not."""
+    return f"{sev}|" + re.sub(r"\d+", lambda m: "#" * len(m.group()), reason or "")
+
+def _sig_legacy(sev, reason):
+    """The fingerprint acks were stored with before 0.54 (every number one '#'). Still honoured so an
+    existing ack does not re-alert on upgrade; it lapses within ACK_TTL like any other."""
     return f"{sev}|" + re.sub(r"\d+", "#", reason or "")
+
+def _ack_key(agent, name):
+    """acks.target for one agent's target. Targets are per (agent, name), so a pair's two halves are
+    acknowledged separately. Older acks were stored under the bare name and still match (_ack_for)."""
+    return f"{agent}\x1f{name}" if agent else name
+
+def _ack_for(acks, agent, name, sev, reason, now):
+    """True when an unlapsed ack covers this target's current condition."""
+    a = acks.get(_ack_key(agent, name))
+    sigs = {_sig(sev, reason)}
+    if a is None:
+        a = acks.get(name)                      # legacy bare-name ack
+    if a is not None and "\x1f" not in (a["target"] or ""):
+        sigs.add(_sig_legacy(sev, reason))      # stored before the fingerprint kept magnitudes
+    return bool(a and (now - a["ts"]) < ACK_TTL and a["sig"] in sigs)
 
 def latest_status(conn):
     """Latest status row per target, joined to target meta, annotated with an `acked` flag."""
@@ -597,8 +759,7 @@ def latest_status(conn):
     now = int(time.time())
     acks = {a["target"]: a for a in conn.execute("SELECT target,sig,ts FROM acks").fetchall()}
     for r in rows:
-        a = acks.get(r["name"])
-        r["acked"] = bool(a and (now - a["ts"]) < ACK_TTL and _sig(r["severity"], _reason(r)) == a["sig"])
+        r["acked"] = _ack_for(acks, r.get("agent"), r["name"], r["severity"], _reason(r), now)
     return rows
 
 
@@ -776,23 +937,34 @@ async def ack_target(request: Request):
     """Acknowledge a target's current WARN/CRIT - silence it until the condition changes or ACK_TTL
     lapses. Records a fingerprint of the current severity+reason so a *different* problem re-alerts."""
     body = await _json(request)
-    target = body.get("target")
+    target = body.get("target"); agent = body.get("agent")
     with db() as conn:
-        r = {x["name"]: x for x in latest_status(conn)}.get(target)
-        if not r:
+        # `agent` picks one half of a same-named pair; without it, a name only one agent reports
+        rows = [x for x in latest_status(conn) if x["name"] == target and (not agent or x.get("agent") == agent)]
+        if not rows:
             raise HTTPException(404, f"unknown target '{target}'")
+        if len(rows) > 1:
+            raise HTTPException(400, f"'{target}' is reported by several agents; say which (agent)")
+        r = rows[0]
         if r["severity"] not in ("WARN", "CRIT"):
             raise HTTPException(400, f"nothing to acknowledge - {target} is {r['severity']}")
         conn.execute("INSERT INTO acks(target,sig,ts,note) VALUES(?,?,?,?) "
                      "ON CONFLICT(target) DO UPDATE SET sig=excluded.sig,ts=excluded.ts,note=excluded.note",
-                     (target, _sig(r["severity"], _reason(r)), int(time.time()), body.get("note")))
+                     (_ack_key(r.get("agent"), target), _sig(r["severity"], _reason(r)), int(time.time()),
+                      body.get("note")))
         conn.commit()
-    return {"ok": True, "target": target, "acked": True}
+    return {"ok": True, "target": target, "agent": r.get("agent"), "acked": True}
 
 @app.delete("/api/v1/backup/acks/{target}")
-def unack_target(target: str):
+def unack_target(target: str, agent: str = None):
+    """Clear an ack: this agent's (when given) and any older bare-name one for the target."""
     with db() as conn:
         n = conn.execute("DELETE FROM acks WHERE target=?", (target,)).rowcount
+        if agent:
+            n += conn.execute("DELETE FROM acks WHERE target=?", (_ack_key(agent, target),)).rowcount
+        else:
+            n += conn.execute("DELETE FROM acks WHERE instr(target, char(31)) > 0 "
+                              "AND substr(target, instr(target, char(31)) + 1) = ?", (target,)).rowcount
         conn.commit()
     return {"ok": True, "target": target, "removed": n}
 
@@ -948,12 +1120,29 @@ def unhide_target(tid: int):
         conn.commit()
     return {"ok": True, "shown": {"agent": row["agent"], "name": row["name"]}}
 
+def _detail_for_viewer(d):
+    """A status detail without the file names in it (S6): AIDE's changed paths and the files a pool's
+    errors are in become counts."""
+    d = dict(d)
+    if "aide_pending" in d:
+        d["aide_pending"] = []
+    sc = d.get("scrub")
+    if isinstance(sc, dict) and isinstance(sc.get("error_files"), dict):
+        ef = sc["error_files"]
+        d["scrub"] = dict(sc, error_files={k: v for k, v in ef.items() if k != "items"}
+                          | {"count": len(ef.get("items") or [])})
+    return d
+
 @app.get("/api/v1/backup/status")
-def status():
+def status(request: Request):
+    viewer = _is_viewer(request)
     with db() as conn:
         rows = latest_status(conn)
     for r in rows:
         r["detail"] = json.loads(r.get("detail_json") or "{}")
+        if viewer:
+            r["detail"] = _detail_for_viewer(r["detail"])
+            r["detail_json"] = json.dumps(r["detail"])
     rows.sort(key=lambda r: SEV_ORDER.get(r["severity"], 9))
     return {"targets": rows}
 
@@ -1094,6 +1283,10 @@ async def _json(request):
     except Exception:
         raise HTTPException(400, "invalid JSON body")
 
+def _one_line(s):
+    """Control characters (CR, LF, tabs, ...) become spaces: for anything that ends up in a header."""
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(s or "")).strip()
+
 def dispatch_alert(sev, title, body, key, info_email=False, force_gotify=False, cooldown=None):
     """Central alerting - the API is the only place email/Gotify go out (agents carry no creds).
     force_gotify: push to Gotify even for a WARN/INFO (used by the removable 2nd-leg reminder + its
@@ -1110,6 +1303,9 @@ def dispatch_alert(sev, title, body, key, info_email=False, force_gotify=False, 
         env["NOTIFY_FORCE_GOTIFY"] = "1"
     if cooldown is not None:
         env["NOTIFY_COOLDOWN"] = str(int(cooldown))
+    # The title becomes a mail Subject: header and carries agent-supplied names, so no line breaks
+    # (a newline there could add a Bcc:). notify.sh strips them too; this covers any other transport.
+    title = _one_line(title); key = _one_line(key)
     try:
         subprocess.run(["bash", NOTIFY_SH, sev, title, body or sev, key], env=env, timeout=30)
     except Exception:
@@ -1499,7 +1695,15 @@ async def report(request: Request):
     payload = await _json(request)
     agent = payload.get("agent", "unknown")
     _own(request, agent)
-    now = int(payload.get("ts") or time.time())
+    # The server's clock, never the report's: a future `ts` (a wrong clock on the vault, or a forged
+    # report) used to prune every agent's history and leave the sender "seen" years ahead, never stale.
+    now = int(time.time())
+    try:
+        skew = int(payload.get("ts") or now) - now
+    except (TypeError, ValueError):
+        skew = 0
+    if abs(skew) > 300:
+        print(f"[report] agent {agent!r} clock is {skew:+d}s off the server's; using the server's", flush=True)
     can_exec = 1 if payload.get("can_execute") else 0
     interval = int(payload.get("interval") or 0) or None   # agent's own poll cadence (for staleness)
     version = (payload.get("version") or "").strip() or None   # agent's running cairn version
@@ -1549,8 +1753,7 @@ async def report(request: Request):
                 _record_smart_day(conn, now, d)
             if sev in ("WARN", "CRIT"):
                 why = ", ".join(d.get("reasons", [])) or (s.get("last_error") or "")
-                a = acks.get(name)
-                if a and (now - a["ts"]) < ACK_TTL and _sig(sev, why) == a["sig"]:
+                if _ack_for(acks, agent, name, sev, why, now):
                     continue   # acknowledged: same condition stays quiet until it changes or the ack lapses
                 hint = d.get("notify_hint") or {}
                 kw = {}
@@ -1577,7 +1780,8 @@ async def report(request: Request):
         # still reports them - otherwise the upsert above would re-enable them every cycle.
         conn.execute("UPDATE targets SET enabled=0 WHERE id IN "
                      "(SELECT t.id FROM targets t JOIN target_retired r ON t.agent=r.agent AND t.name=r.name)")
-        conn.execute("DELETE FROM status WHERE ts < ?", (now - 90 * DAY,))
+        conn.execute("DELETE FROM status WHERE ts < ? AND target_id IN (SELECT id FROM targets WHERE agent=?)",
+                     (now - 90 * DAY, agent))   # this agent's history only
         # One-shot self-update signal: if an operator pressed Update for this agent, tell it once (in
         # this response) and clear the flag so it doesn't loop.
         row = conn.execute("SELECT update_requested FROM agents WHERE name=?", (agent,)).fetchone()
@@ -1681,10 +1885,9 @@ async def intent_progress(iid: int, request: Request):
 async def create_action(request: Request):
     body = await _json(request)
     target = body.get("target"); action = body.get("action")
-    requested_by = body.get("requested_by", "ui")
+    # Audit trail: always the signed-in account (session user or token label), never the body's word.
     who = _whoami(request)
-    if who and requested_by == "ui":
-        requested_by = f"ui:{who}"     # audit trail: which account queued it (session user or token label)
+    requested_by = f"ui:{who}" if who else "ui"
     if action not in ALLOWED_ACTIONS:
         raise HTTPException(400, f"action must be one of {sorted(ALLOWED_ACTIONS)}")
     # options carried to the agent (it builds the command from its trusted config + these).
@@ -1786,9 +1989,28 @@ async def create_action(request: Request):
     return {"id": iid, "state": "pending", "target": target, "action": action,
             "agent": r["agent"], "opts": opts}
 
+# What a read-only viewer sees of an action: what ran, on which card, and when. Not its output, its
+# paths, its options or who asked (command output and restore paths carry file and folder names).
+_VIEWER_ACTION_COLS = ("id", "target", "action", "state", "created_ts", "claimed_ts", "result_ts")
+_VIEWER_ACTION_FLAGS = ("mirror", "dryrun")
+
+def _is_viewer(request):
+    return getattr(request.state, "role", None) == "viewer"
+
+def _action_for_viewer(r):
+    try:
+        o = json.loads(r.get("opts") or "{}")
+    except (ValueError, TypeError):
+        o = {}
+    out = {k: r.get(k) for k in _VIEWER_ACTION_COLS}
+    out["opts"] = json.dumps({k: True for k in _VIEWER_ACTION_FLAGS if o.get(k)})
+    out["result"] = None
+    return out
+
 @app.get("/api/v1/backup/actions")
-def list_actions(limit: int = 20, target: str = None):
-    """Recent intents, newest first. Pass ?target=<name> for one card's action history."""
+def list_actions(request: Request, limit: int = 20, target: str = None):
+    """Recent intents, newest first. Pass ?target=<name> for one card's action history. A viewer gets
+    state and times only (_action_for_viewer)."""
     with db() as conn:
         if target:
             rows = [dict(r) for r in conn.execute(
@@ -1798,6 +2020,8 @@ def list_actions(limit: int = 20, target: str = None):
             rows = [dict(r) for r in conn.execute(
                 "SELECT i.*, t.name AS target FROM intents i LEFT JOIN targets t ON t.id=i.target_id "
                 "ORDER BY i.created_ts DESC LIMIT ?", (limit,)).fetchall()]
+    if _is_viewer(request):
+        rows = [_action_for_viewer(r) for r in rows]
     return {"actions": rows}
 
 # ---------------- removable drive <-> dataset links (discovery + confirm) --------------
@@ -1965,10 +2189,15 @@ async def agent_removable_links_push(request: Request):
         return {"ok": True, "links": _links_for(conn, removable=removable, agent=agent)}
 
 @app.get("/api/v1/backup/removable-links")
-def removable_links_list(removable: str = None):
-    """All links (confirmed + suggested) for the dashboard. (auth: admin/viewer via middleware)"""
+def removable_links_list(request: Request, removable: str = None):
+    """All links (confirmed + suggested) for the dashboard. (auth: admin/viewer via middleware) A viewer
+    does not get the drive's folder names, excludes or discovery details."""
     with db() as conn:
-        return {"links": _links_for(conn, removable=removable)}
+        links = _links_for(conn, removable=removable)
+    if _is_viewer(request):
+        for L in links:
+            L.update(dest_subpath="", excludes="[]", meta_json=None)
+    return {"links": links}
 
 @app.post("/api/v1/backup/removable-links")
 async def removable_links_confirm(request: Request):
@@ -2117,12 +2346,16 @@ async def recovery_manifest_push(request: Request):
     only walked_ts so it isn't retried until the next interval, preserving any prior good manifest."""
     body = await _json(request)
     target = body.get("target"); kind = body.get("kind") or "deleted"
+    # A token bound to an agent writes only that agent's manifests; an unbound one names its agent
+    # (agents since 0.53.4 send it) or falls back to the name-only pick older agents relied on.
+    bound = getattr(request.state, "agent_bound", None)
+    agent = body.get("agent") or bound
+    _own(request, agent)
     now = int(time.time())
     with db() as conn:
-        r = conn.execute("SELECT id FROM targets WHERE name=? ORDER BY (agent IS NULL), id LIMIT 1",
-                         (target,)).fetchone()
+        r = _target_by_name(conn, target, agent)
         if not r:
-            raise HTTPException(404, f"unknown target '{target}'")
+            raise HTTPException(404, f"unknown target '{target}'" + (f" for agent '{agent}'" if agent else ""))
         if not body.get("ok"):
             conn.execute(
                 "INSERT INTO recovery_manifests(target_id,kind,gz,entry_count,raw_bytes,walked_ts) "
@@ -2147,11 +2380,11 @@ async def recovery_manifest_push(request: Request):
     return {"ok": True, "stored": True}
 
 @app.get("/api/v1/backup/recovery-manifest")
-def recovery_manifest_get(target: str, kind: str = "deleted"):
-    """The dashboard reads a stored manifest (decompressed) to render the recovery browser instantly."""
+def recovery_manifest_get(target: str, kind: str = "deleted", agent: str = None):
+    """The dashboard reads a stored manifest (decompressed) to render the recovery browser instantly.
+    `agent` picks one half of a same-named pair."""
     with db() as conn:
-        r = conn.execute("SELECT id FROM targets WHERE name=? ORDER BY (agent IS NULL), id LIMIT 1",
-                         (target,)).fetchone()
+        r = _target_by_name(conn, target, agent)
         if not r:
             raise HTTPException(404, f"unknown target '{target}'")
         m = conn.execute("SELECT gz, entry_count, raw_bytes, walked_ts FROM recovery_manifests "
@@ -2214,13 +2447,14 @@ def _preview_backup_now(target, r):
     return out
 
 @app.get("/api/v1/backup/actions/preview")
-def preview_action(target: str, action: str, create_snapshot: bool = True, path: str = None):
+def preview_action(target: str, action: str, create_snapshot: bool = True, path: str = None,
+                   agent: str = None):
     """Return the exact argv a click WILL run, rebuilt from the stored target row - so the confirm
     dialog can show it. Read-only: only actions whose build_command has no side effects are previewed;
     the removable 'backup-now' is rebuilt from its stored links with a <mount> placeholder (see
     _preview_backup_now); any remaining action resolves on the agent at run time."""
     with db() as conn:
-        r = conn.execute("SELECT name,type,source,dest,encrypted FROM targets WHERE name=?", (target,)).fetchone()
+        r = _target_by_name(conn, target, agent, "name,type,source,dest,encrypted")
     if not r:
         raise HTTPException(404, f"unknown target '{target}'")
     if action == "backup-now" and r["type"] == "removable":
@@ -2236,13 +2470,13 @@ def preview_action(target: str, action: str, create_snapshot: bool = True, path:
     return {"cmd": " ".join(cmd)} if not err else {"cmd": None, "error": err}
 
 @app.get("/api/v1/backup/actions/{iid}")
-def get_action(iid: int):
+def get_action(iid: int, request: Request):
     with db() as conn:
         r = conn.execute("SELECT i.*, t.name AS target FROM intents i "
                          "LEFT JOIN targets t ON t.id=i.target_id WHERE i.id=?", (iid,)).fetchone()
     if not r:
         raise HTTPException(404, "no such action")
-    return dict(r)
+    return _action_for_viewer(dict(r)) if _is_viewer(request) else dict(r)
 
 # ---------------- enrollment (two-tier): agent trades its enroll secret for an access token ----
 # Authenticated by the enrollment SECRET itself (not admin/agent role) - see middleware bypass.
@@ -3076,6 +3310,7 @@ async function previewCmd(b){
   var q='/api/v1/backup/actions/preview?target='+encodeURIComponent(b.target)+'&action='+encodeURIComponent(b.action);
   if(b.create_snapshot!=null) q+='&create_snapshot='+b.create_snapshot;
   if(b.path!=null) q+='&path='+encodeURIComponent(b.path);
+  if(b.agent) q+='&agent='+encodeURIComponent(b.agent);
   try{ var j=await (await fetch(q)).json(); return j.cmd||j.note||j.error||''; }catch(e){ return ''; }
 }
 // ---- custom modal + toast (replaces native confirm/alert/prompt) ----
@@ -3287,14 +3522,14 @@ async function updateAgent(name){
   catch(e){ toast('Failed to queue update: '+e,'err'); return; }
   toast('Update queued for "'+name+'" - runs on its next check-in');
 }
-async function ackTarget(t){
+async function ackTarget(t, agent){
   if(!(await uiConfirm('Acknowledge','Acknowledge <b>'+esc(t)+'</b>? Silences this warning until the condition changes or 14 days pass.',{okText:'Acknowledge'}))) return;
   try{ await fetch('/api/v1/backup/acks',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({target:t})}); }catch(e){ toast('Ack failed: '+e,'err'); return; }
+        body:JSON.stringify({target:t, agent:agent||null})}); }catch(e){ toast('Ack failed: '+e,'err'); return; }
   ackRefresh();   // in-place: re-render the card (now ACK'D) + the header rollup, no full reload
 }
-async function unackTarget(t){
-  try{ await fetch('/api/v1/backup/acks/'+encodeURIComponent(t),{method:'DELETE'}); }
+async function unackTarget(t, agent){
+  try{ await fetch('/api/v1/backup/acks/'+encodeURIComponent(t)+(agent?'?agent='+encodeURIComponent(agent):''),{method:'DELETE'}); }
   catch(e){ toast('Clear failed: '+e,'err'); return; }
   ackRefresh();
 }
@@ -4241,11 +4476,12 @@ def _smart_card(r, cid=""):
            else f'<div class=hempty>{optin_note}</div>')
     why = _esc(", ".join(d.get("reasons", [])) or (r.get("last_error") or ""))
     why_html = f'<div class="why">{why}</div>' if why else ""
+    _ackagj = _js(r.get("agent") or "")   # which agent's half of a same-named pair
     if acked:
-        ack_html = (f'<button class="ackbtn on" onclick="unackTarget({nj})" '
+        ack_html = (f'<button class="ackbtn on" onclick="unackTarget({nj},{_ackagj})" '
                     f'data-tip="acknowledged - click to clear">✓ acknowledged</button>')
     elif r["severity"] in ("WARN", "CRIT"):
-        ack_html = f'<button class=ackbtn onclick="ackTarget({nj})">Acknowledge</button>'
+        ack_html = f'<button class=ackbtn onclick="ackTarget({nj},{_ackagj})">Acknowledge</button>'
     else:
         ack_html = ""
     probed = f'<span class=smprobe data-tip="SMART is cached and refreshed periodically, not on every poll">read {_ago(d.get("probed_ts"))}</span>' if d.get("probed_ts") else ""
@@ -4355,7 +4591,8 @@ def _removable_links_html(r, viewer=False):
     linked = {L["dataset"] for L in links}
     out = []
     for L in links:
-        full = _esc(srcmap.get(L["dataset"]) or L["dataset"]); sub = _esc(L["dest_subpath"]); lid = int(L["id"])
+        full = _esc(srcmap.get(L["dataset"]) or L["dataset"]); lid = int(L["id"])
+        sub = "the drive" if viewer else _esc(L["dest_subpath"])   # a viewer sees no folder names (S6)
         ds_js = _esc(L["dataset"]); dsj = _js(L["dataset"]); confirmed = bool(L["confirmed"])
         try:
             meta = json.loads(L.get("meta_json") or "{}")
@@ -4367,6 +4604,9 @@ def _removable_links_html(r, viewer=False):
             excl = []
         exnames = [e.lstrip("/") for e in excl]; exset = set(exnames)
         cen = meta.get("census") or {}
+        if viewer:   # the census counts stay; its folder names, the excludes and the folder table do not
+            exnames, exset = [], set()
+            cen = {k: v for k, v in cen.items() if k not in ("by_folder", "src_folders")}
         # per-link state: size/mount of the SOURCE (from zfs, in the census), whether this is a fresh
         # link (never synced), and its per-dataset mirror flag.
         src_bytes = cen.get("src_bytes"); src_mounted = cen.get("src_mounted", True); src_locked = cen.get("src_locked", False)
@@ -4519,12 +4759,17 @@ def _subtitle(path_html, metas=()):
                 + '</div>') if items else ""
     return f'<div class=src>{path_row}{meta_row}</div>' if (path_row or meta_row) else ""
 
-def _pool_errors_html(r):
+def _pool_errors_html(r, viewer=False):
     """Pool card body: which files the pool's errors are in (from `zpool status -v`, grouped per file),
-    and the note left when the errors were accepted. Empty when the pool has no errors on record."""
+    and the note left when the errors were accepted. Empty when the pool has no errors on record. A
+    viewer gets the number of files, not their names."""
     sc = (json.loads(r.get("detail_json") or "{}").get("scrub") or {})
     ef, acc = sc.get("error_files") or {}, sc.get("accepted") or {}
     out = ""
+    if viewer and ef.get("items"):
+        k = len(ef["items"])
+        out = f'<div class=am>Errors are in {k} file{"s" if k != 1 else ""}; sign in as an admin to see which.</div>'
+        ef = {}
     for x in ef.get("items") or []:
         where = []
         if x.get("live"): where.append("live file")
@@ -4561,6 +4806,10 @@ def _aide_html(r, can_act, viewer):
     if not rows:
         return ""
     n = _esc(r["name"]); nj = _js(r["name"]); out = ""
+    if viewer:   # paths are file names: a viewer gets the count only (S6)
+        k = d.get("aide_total", len(rows))
+        return (f'<div class=aidelist><div class=am>{k} unreviewed change{"s" if k != 1 else ""}; '
+                f'sign in as an admin to see the paths.</div></div>')
     for x in rows:
         p = x.get("path") or ""
         btn = "" if (viewer or not can_act) else (
@@ -4639,13 +4888,14 @@ def _card(r, can_act, viewer=False, cid=""):
                     f'<div class="smdet" hidden><pre class=jlogpre>{_esc(chr(10).join(jr))}</pre></div></div>')
     acked = r.get("acked")
     card_cls, cs_text = ("ack", "ACK’D") if acked else (sev, r["severity"])
+    _ackagj = _js(r.get("agent") or "")   # which agent's half of a same-named pair
     if viewer:      # read-only: show the ACK'D state as a static badge, but no acknowledge control
         ack_html = ('<span class="ackbtn on" data-tip="acknowledged">✓ acknowledged</span>' if acked else "")
     elif acked:
-        ack_html = (f'<button class="ackbtn on" onclick="unackTarget({nj})" '
+        ack_html = (f'<button class="ackbtn on" onclick="unackTarget({nj},{_ackagj})" '
                     f'data-tip="acknowledged - click to clear">✓ acknowledged</button>')
     elif r["severity"] in ("WARN", "CRIT") and r["type"] != "aide":
-        ack_html = f'<button class=ackbtn onclick="ackTarget({nj})">Acknowledge</button>'
+        ack_html = f'<button class=ackbtn onclick="ackTarget({nj},{_ackagj})">Acknowledge</button>'
     else:
         ack_html = ""
     title = _esc(d["label"]) if d.get("label") else n     # schedule cards carry a friendly label
@@ -4658,7 +4908,7 @@ def _card(r, can_act, viewer=False, cid=""):
     return (f'<div class="card {card_cls}"{idattr} data-t="{n}"><div class="ch"><span class="cn">{title}{_tier_badge(r.get("tier"))}</span>'
             f'<span class="chr"><span class="cbusy" data-tip="action running"></span>'
             f'<span class="cs">{cs_text}</span></span></div>{src_html}{sched_html}{mr_html}{scrub_html}{why_html}'
-            f'{_aide_html(r, can_act, viewer)}{_pool_errors_html(r)}{ack_html}{_acts(r, can_act, viewer)}{_removable_links_html(r, viewer)}'
+            f'{_aide_html(r, can_act, viewer)}{_pool_errors_html(r, viewer)}{ack_html}{_acts(r, can_act, viewer)}{_removable_links_html(r, viewer)}'
             f'{hist_html}{log_html}{hide_html}</div>')
 
 def _heatmap(order_names):

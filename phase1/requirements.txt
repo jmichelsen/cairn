@@ -1,4 +1,4 @@
-# cairn Phase 1
+# cairn Phase 1: the loose input. The image installs the exact pins in ../requirements.lock.
 PyYAML>=6.0
 fastapi>=0.110
 uvicorn[standard]>=0.29

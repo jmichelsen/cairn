@@ -43,3 +43,13 @@ def test_agent_token_dropped_from_env_is_deactivated(monkeypatch):
     _seed(monkeypatch, "admin-x", "agent-1")
     assert api._lookup_role("agent-1") == "agent"
     assert api._lookup_role("agent-2") is None
+
+
+def test_env_agent_token_written_name_colon_token_is_bound(monkeypatch):
+    _seed(monkeypatch, "admin-bind", "homebox:tok-home,tok-bare")
+    assert api._lookup_role("tok-home") == "agent"
+    assert api._agent_binding("tok-home") == "homebox"
+    assert api._lookup_role("tok-bare") == "agent"
+    assert api._agent_binding("tok-bare") is None          # old bare form still works, unbound
+    _seed(monkeypatch, "admin-bind", "vaultbox:tok-home,tok-bare")
+    assert api._agent_binding("tok-home") == "vaultbox"    # the binding follows the env

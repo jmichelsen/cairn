@@ -486,7 +486,8 @@ def test_aide_card_lists_changes_with_accept_for_admin_only():
     assert "/etc/hosts" in admin and ">Accept<" in admin and "Accept all (1)" in admin
     assert ">Acknowledge<" not in admin            # Accept is the acknowledgement on this card
     ro = api._card(r, can_act=False, viewer=True)
-    assert "/etc/hosts" in ro and ">Accept<" not in ro and "Accept all" not in ro
+    assert "/etc/hosts" not in ro and ">Accept<" not in ro and "Accept all" not in ro   # S6: count only
+    assert "1 unreviewed change" in ro
 
 
 def test_aide_accept_is_allowed_action():
@@ -719,3 +720,250 @@ def test_confirming_a_stored_link_with_a_bad_folder_is_refused():
         assert e.status_code == 400
     with api.db() as conn:
         assert api._links_for(conn, removable="usbO")[0]["confirmed"] == 0
+
+
+# ---- S7 (2026-12-08 review): an agent token writes only its own agent's manifests ----------------
+def _push_manifest(body, bound=None):
+    import asyncio
+    req = _req("/api/v1/backup/agent/recovery-manifest", "POST", {}, json.dumps(body).encode())
+    req.state.agent_bound = bound
+    return asyncio.run(api.recovery_manifest_push(req))
+
+
+def _manifest_walked(tid, kind="deleted"):
+    with api.db() as conn:
+        r = conn.execute("SELECT walked_ts FROM recovery_manifests WHERE target_id=? AND kind=?",
+                         (tid, kind)).fetchone()
+    return r["walked_ts"] if r else None
+
+
+def test_bound_token_cannot_push_another_agents_manifest():
+    from fastapi import HTTPException
+    home = _seed_local("PicsS7", "tank/PicsS7", "homeS7")
+    vault = _seed_local("PicsS7", "vault/PicsS7", "vaultS7")
+    for body in ({"target": "PicsS7", "ok": False}, {"agent": "homeS7", "target": "PicsS7", "ok": False}):
+        try:
+            _push_manifest(body, bound="vaultS7")
+            if body.get("agent"):
+                raise AssertionError("a vault token pushed home's manifest")
+        except HTTPException as e:
+            assert e.status_code == 403
+    assert _manifest_walked(home) is None
+    assert _manifest_walked(vault) is not None          # the bare push landed on the vault's own target
+
+
+def test_bound_token_gets_404_for_a_target_its_agent_does_not_have():
+    from fastapi import HTTPException
+    home = _seed_local("DocsS7", "tank/DocsS7", "homeS7b")
+    try:
+        _push_manifest({"target": "DocsS7", "ok": False}, bound="vaultS7b")
+        raise AssertionError("stored a manifest on another agent's target")
+    except HTTPException as e:
+        assert e.status_code == 404
+    assert _manifest_walked(home) is None
+
+
+def test_unbound_push_with_agent_picks_that_half_of_a_pair():
+    home = _seed_local("ProjS7", "tank/ProjS7", "homeS7c")
+    vault = _seed_local("ProjS7", "vault/ProjS7", "vaultS7c")
+    _push_manifest({"agent": "vaultS7c", "target": "ProjS7", "ok": False})
+    assert _manifest_walked(vault) is not None and _manifest_walked(home) is None
+    assert api.recovery_manifest_get("ProjS7", "deleted", agent="vaultS7c") == {"present": False}
+
+
+def test_preview_is_scoped_to_the_named_agent():
+    _seed_local("PrevS7", "tank/PrevS7", "homeS7d")
+    _seed_local("PrevS7", "vault/PrevS7", "vaultS7d")
+    assert "vault/PrevS7" in api.preview_action("PrevS7", "snapshot", agent="vaultS7d")["cmd"]
+    assert "tank/PrevS7" in api.preview_action("PrevS7", "snapshot", agent="homeS7d")["cmd"]
+
+
+# ---- S4 (2026-12-08 review): reports are stamped with the server's clock -------------------------
+def _report_as(agent, statuses, ts):
+    import asyncio
+    body = json.dumps({"agent": agent, "ts": ts, "statuses": statuses}).encode()
+    return asyncio.run(api.report(_req("/api/v1/backup/report", "POST", {}, body)))
+
+
+def test_future_dated_report_neither_prunes_others_nor_postdates_itself():
+    other = _seed_local("keepS4", "tank/keepS4", "otherS4")
+    with api.db() as conn:   # a row 30 days old: well inside the 90-day window
+        conn.execute("INSERT INTO status(ts,target_id,severity) VALUES(?,?, 'OK')",
+                     (int(time.time()) - 30 * api.DAY, other))
+        conn.commit()
+    before = time.time()
+    _report_as("skewS4", [{"name": "s4pool", "type": "pool", "severity": "OK"}],
+               int(time.time()) + 4 * 365 * api.DAY)
+    with api.db() as conn:
+        n = conn.execute("SELECT COUNT(*) FROM status WHERE target_id=? AND ts > 1", (other,)).fetchone()[0]
+        last = conn.execute("SELECT last_report_ts FROM agents WHERE name='skewS4'").fetchone()[0]
+        row_ts = conn.execute("SELECT s.ts FROM status s JOIN targets t ON t.id=s.target_id "
+                              "WHERE t.name='s4pool' AND t.agent='skewS4'").fetchone()[0]
+    assert n == 1                                   # the other agent's history survived
+    assert before - 1 <= last <= time.time() + 1    # seen now, not in four years
+    assert before - 1 <= row_ts <= time.time() + 1
+
+
+def test_report_prunes_only_its_own_agents_old_rows():
+    mine = _seed_local("oldmineS4", "tank/oldmineS4", "pruneS4")
+    theirs = _seed_local("oldtheirsS4", "tank/oldtheirsS4", "elseS4")
+    old = int(time.time()) - 100 * api.DAY
+    with api.db() as conn:
+        for tid in (mine, theirs):
+            conn.execute("INSERT INTO status(ts,target_id,severity) VALUES(?,?, 'OK')", (old, tid))
+        conn.commit()
+    _report_as("pruneS4", [{"name": "oldmineS4", "type": "zfs-local", "severity": "OK"}], 0)
+    with api.db() as conn:
+        def has_old(tid):
+            return conn.execute("SELECT 1 FROM status WHERE target_id=? AND ts=?", (tid, old)).fetchone()
+        assert has_old(mine) is None and has_old(theirs) is not None
+
+
+# ---- S6 (2026-12-08 review): a read-only viewer sees no file names or action output --------------
+def _viewer_tok(tag):
+    with api.db() as conn:
+        conn.execute("INSERT OR IGNORE INTO auth_tokens(hash,role,kind,label,created_ts,active) "
+                     "VALUES(?,'viewer','access',?,1,1)", (api._hash(f"viewer-{tag}"), f"viewer-{tag}"))
+        conn.commit()
+    return f"viewer-{tag}"
+
+
+def _as(role):
+    r = _req("/x")
+    r.state.role = role
+    return r
+
+
+def test_viewer_cannot_read_recovery_manifests():
+    tok = _viewer_tok("s6m")
+    assert _gate("/api/v1/backup/recovery-manifest", tok) == 403
+    assert _gate("/api/v1/backup/recovery-manifest", "test-admin-token") == 200
+    assert _gate("/api/v1/backup/health", tok) == 200          # the status view still works
+
+
+def test_viewer_gets_action_state_and_times_but_no_output_or_paths():
+    tid = _seed_local("PicsS6", "tank/PicsS6", "homeS6")
+    with api.db() as conn:
+        iid = conn.execute(
+            "INSERT INTO intents(target_id,action,opts,state,requested_by,created_ts,result,result_ts) "
+            "VALUES(?,'restore',?, 'done','ui:admin',5,?,9) RETURNING id",
+            (tid, json.dumps({"path": "/tank/PicsS6/kids/secret.jpg", "mirror": True}),
+             json.dumps({"ok": True, "output": "restored /tank/PicsS6/kids/secret.jpg"}))).fetchone()[0]
+        conn.commit()
+    for got in (api.get_action(iid, _as("viewer")),
+                [a for a in api.list_actions(_as("viewer"), target="PicsS6")["actions"] if a["id"] == iid][0]):
+        assert "secret.jpg" not in json.dumps(got)
+        assert got["state"] == "done" and got["result_ts"] == 9 and got["action"] == "restore"
+        assert got["result"] is None and "requested_by" not in got
+        assert json.loads(got["opts"]) == {"mirror": True}
+    assert "secret.jpg" in api.get_action(iid, _as("admin"))["result"]
+
+
+def test_viewer_gets_links_without_folder_names():
+    with api.db() as conn:
+        api._link_confirm(conn, "homeS6", "usbS6", "PicsS6L", "cairn/home/Kids-Folder", 1)
+    v = api.removable_links_list(_as("viewer"), removable="usbS6")["links"]
+    assert v and "Kids-Folder" not in json.dumps(v)
+    a = api.removable_links_list(_as("admin"), removable="usbS6")["links"]
+    assert a[0]["dest_subpath"] == "cairn/home/Kids-Folder"
+
+
+def test_viewer_status_and_cards_hide_aide_and_pool_error_paths():
+    aide = {"name": "aideS6", "type": "aide", "severity": "WARN", "agent": "a",
+            "detail_json": json.dumps({"aide_pending": [{"path": "/home/kid/diary.txt", "kind": "changed",
+                                                         "first": "2026-12-01"}], "aide_total": 1})}
+    h = api._aide_html(aide, can_act=True, viewer=True)
+    assert "diary.txt" not in h and "1 unreviewed change" in h
+    assert "diary.txt" in api._aide_html(aide, can_act=True, viewer=False)
+    ef = {"items": [{"dataset": "tank/docs", "path": "taxes-2026.pdf", "live": True}]}
+    pool = _row("mcz", scrub={"scrub_errors": 1, "error_files": ef})
+    assert "taxes-2026.pdf" not in api._pool_errors_html(pool, viewer=True)
+    assert "taxes-2026.pdf" in api._pool_errors_html(pool)
+    d = api._detail_for_viewer({"aide_pending": [{"path": "/x/diary.txt"}],
+                                "scrub": {"scrub_errors": 1, "error_files": ef}})
+    assert "diary.txt" not in json.dumps(d) and "taxes" not in json.dumps(d)
+    assert d["scrub"]["error_files"]["count"] == 1 and d["scrub"]["scrub_errors"] == 1
+
+
+def test_viewer_removable_card_shows_no_folder_names():
+    with api.db() as conn:
+        conn.execute("INSERT INTO targets(name,type,source,dest,agent,enabled) VALUES('usbS6c','removable','','','homeS6c',1)")
+        api._link_confirm(conn, "homeS6c", "usbS6c", "PicsS6c", "cairn/home/SubFolderX", 1)
+        meta = {"census": {"pct": 0.5, "add": 1, "update": 0, "delete": 0, "bytes_add": 10,
+                           "by_folder": [{"folder": "KidsPhotosY", "add": 1, "update": 0, "delete": 0}],
+                           "src_folders": ["TaxesZ"]}}
+        conn.execute("UPDATE removable_links SET meta_json=?, excludes=?, last_backup_ts=5 WHERE removable='usbS6c'",
+                     (json.dumps(meta), json.dumps(["/PrivateW"])))
+        conn.commit()
+    row = {"name": "usbS6c", "type": "removable", "agent": "homeS6c", "detail_json": "{}"}
+    admin = api._removable_links_html(row, viewer=False)
+    assert all(x in admin for x in ("SubFolderX", "KidsPhotosY", "TaxesZ", "PrivateW"))
+    ro = api._removable_links_html(row, viewer=True)
+    assert not any(x in ro for x in ("SubFolderX", "KidsPhotosY", "TaxesZ", "PrivateW"))
+    assert "PicsS6c" in ro and "50%" in ro       # what is linked and how well it matches still shows
+
+
+# ---- S11 (2026-12-08 review): acks are per agent, and a count that grows re-alerts -------------
+def _report_from(agent, statuses):
+    import asyncio
+    body = json.dumps({"agent": agent, "ts": 0, "statuses": statuses}).encode()
+    return asyncio.run(api.report(_req("/api/v1/backup/report", "POST", {}, body)))
+
+
+def _ack(target, agent=None):
+    import asyncio
+    body = {"target": target}
+    if agent:
+        body["agent"] = agent
+    return asyncio.run(api.ack_target(_req("/api/v1/backup/acks", "POST", {}, json.dumps(body).encode())))
+
+
+def _bad(name, why):
+    return {"name": name, "type": "pool", "severity": "WARN", "detail_json": json.dumps({"reasons": [why]})}
+
+
+def test_a_count_that_grows_by_an_order_of_magnitude_re_alerts(monkeypatch):
+    sent = []
+    monkeypatch.setattr(api, "dispatch_alert", lambda sev, title, *a, **k: sent.append(title))
+    _report_from("homeS11", [_bad("poolS11", "2 checksum errors")])
+    _ack("poolS11")
+    sent.clear()
+    _report_from("homeS11", [_bad("poolS11", "3 checksum errors")])
+    assert sent == []                                       # same magnitude: still quiet
+    _report_from("homeS11", [_bad("poolS11", "900 checksum errors")])
+    assert sent == ["poolS11: WARN"]                        # far worse: alerts again
+
+
+def test_ack_on_one_half_of_a_pair_leaves_the_other_half_alerting(monkeypatch):
+    sent = []
+    monkeypatch.setattr(api, "dispatch_alert", lambda sev, title, *a, **k: sent.append(title))
+    _report_from("homeS11b", [_bad("pairS11", "lag 30h")])
+    _report_from("vaultS11b", [_bad("pairS11", "lag 30h")])
+    from fastapi import HTTPException
+    try:
+        _ack("pairS11")
+        raise AssertionError("acked an ambiguous name")
+    except HTTPException as e:
+        assert e.status_code == 400
+    _ack("pairS11", agent="homeS11b")
+    sent.clear()
+    _report_from("homeS11b", [_bad("pairS11", "lag 31h")])
+    assert sent == []
+    _report_from("vaultS11b", [_bad("pairS11", "lag 31h")])
+    assert sent == ["pairS11: WARN"]
+    with api.db() as conn:
+        acked = {(r["agent"], r["name"]): r["acked"] for r in api.latest_status(conn) if r["name"] == "pairS11"}
+    assert acked == {("homeS11b", "pairS11"): True, ("vaultS11b", "pairS11"): False}
+    assert api.unack_target("pairS11", agent="homeS11b")["removed"] == 1
+
+
+def test_an_ack_stored_before_the_upgrade_still_holds(monkeypatch):
+    sent = []
+    monkeypatch.setattr(api, "dispatch_alert", lambda sev, title, *a, **k: sent.append(title))
+    _report_from("homeS11c", [_bad("oldackS11", "lag 25h")])
+    with api.db() as conn:   # the pre-0.54 form: bare name, one '#' per number
+        conn.execute("INSERT INTO acks(target,sig,ts) VALUES('oldackS11','WARN|lag #h',?)", (int(time.time()),))
+        conn.commit()
+    sent.clear()
+    _report_from("homeS11c", [_bad("oldackS11", "lag 26h")])
+    assert sent == []
