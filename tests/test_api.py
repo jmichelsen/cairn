@@ -719,3 +719,59 @@ def test_confirming_a_stored_link_with_a_bad_folder_is_refused():
         assert e.status_code == 400
     with api.db() as conn:
         assert api._links_for(conn, removable="usbO")[0]["confirmed"] == 0
+
+
+# ---- S7 (2026-12-08 review): an agent token writes only its own agent's manifests ----------------
+def _push_manifest(body, bound=None):
+    import asyncio
+    req = _req("/api/v1/backup/agent/recovery-manifest", "POST", {}, json.dumps(body).encode())
+    req.state.agent_bound = bound
+    return asyncio.run(api.recovery_manifest_push(req))
+
+
+def _manifest_walked(tid, kind="deleted"):
+    with api.db() as conn:
+        r = conn.execute("SELECT walked_ts FROM recovery_manifests WHERE target_id=? AND kind=?",
+                         (tid, kind)).fetchone()
+    return r["walked_ts"] if r else None
+
+
+def test_bound_token_cannot_push_another_agents_manifest():
+    from fastapi import HTTPException
+    home = _seed_local("PicsS7", "tank/PicsS7", "homeS7")
+    vault = _seed_local("PicsS7", "vault/PicsS7", "vaultS7")
+    for body in ({"target": "PicsS7", "ok": False}, {"agent": "homeS7", "target": "PicsS7", "ok": False}):
+        try:
+            _push_manifest(body, bound="vaultS7")
+            if body.get("agent"):
+                raise AssertionError("a vault token pushed home's manifest")
+        except HTTPException as e:
+            assert e.status_code == 403
+    assert _manifest_walked(home) is None
+    assert _manifest_walked(vault) is not None          # the bare push landed on the vault's own target
+
+
+def test_bound_token_gets_404_for_a_target_its_agent_does_not_have():
+    from fastapi import HTTPException
+    home = _seed_local("DocsS7", "tank/DocsS7", "homeS7b")
+    try:
+        _push_manifest({"target": "DocsS7", "ok": False}, bound="vaultS7b")
+        raise AssertionError("stored a manifest on another agent's target")
+    except HTTPException as e:
+        assert e.status_code == 404
+    assert _manifest_walked(home) is None
+
+
+def test_unbound_push_with_agent_picks_that_half_of_a_pair():
+    home = _seed_local("ProjS7", "tank/ProjS7", "homeS7c")
+    vault = _seed_local("ProjS7", "vault/ProjS7", "vaultS7c")
+    _push_manifest({"agent": "vaultS7c", "target": "ProjS7", "ok": False})
+    assert _manifest_walked(vault) is not None and _manifest_walked(home) is None
+    assert api.recovery_manifest_get("ProjS7", "deleted", agent="vaultS7c") == {"present": False}
+
+
+def test_preview_is_scoped_to_the_named_agent():
+    _seed_local("PrevS7", "tank/PrevS7", "homeS7d")
+    _seed_local("PrevS7", "vault/PrevS7", "vaultS7d")
+    assert "vault/PrevS7" in api.preview_action("PrevS7", "snapshot", agent="vaultS7d")["cmd"]
+    assert "tank/PrevS7" in api.preview_action("PrevS7", "snapshot", agent="homeS7d")["cmd"]

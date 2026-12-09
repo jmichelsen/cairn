@@ -126,9 +126,10 @@ it is safe to hand to CI.
 
 **Enrolled agent tokens are bound to their agent name.** An access token traded for an enrollment
 secret carries that agent's name, and the API answers 403 when it reports as, polls or claims intents
-for, or finishes an intent of any other agent. Static `CAIRN_AGENT_TOKENS` and minted tokens carry no
-name and still act for any agent: give each agent its own enrollment secret where that matters. The
-recovery-manifest push is keyed by target name only and is not checked yet.
+for, or finishes an intent of any other agent, or pushes a recovery manifest for another agent's
+target. A static `CAIRN_AGENT_TOKENS` entry written `agentname:token` is bound the same way. A bare
+static token and a minted token carry no name and still act for any agent (the API logs a warning at
+start for each bare one): bind them, or give each agent its own enrollment secret.
 
 <img src="img/viewer-readonly.png" width="640" alt="The dashboard in read-only viewer mode: a READ-ONLY badge and no action controls">
 

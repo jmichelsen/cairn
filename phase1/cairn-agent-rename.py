@@ -162,7 +162,8 @@ def main():
         raise
     print(f"done. Now, on that agent's host: set CAIRN_AGENT_NAME={a.new} where the agent reads it (the unit's\n"
           f"Environment= line wins over cairn.env) and start it. Then change any dest_agent / source_agent\n"
-          f"'{a.old}' in OTHER agents' targets.yaml; the dashboard's configuration banner lists any left.")
+          f"'{a.old}' in OTHER agents' targets.yaml; the dashboard's configuration banner lists any left.\n"
+          f"If the API's CAIRN_AGENT_TOKENS has an entry '{a.old}:<token>', change it to '{a.new}:<token>'.")
     return 0
 
 

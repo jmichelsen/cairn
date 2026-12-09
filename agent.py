@@ -581,7 +581,7 @@ def _push_versions_manifest(t, rel, result):
     whole-dataset scan (rel='') replaces it; a subpath scan replaces just that subtree - so a manual
     'Scan here' is kept, not thrown away, and reopening Versions shows a live tree, never an empty box."""
     api_call("POST", "/api/v1/backup/agent/recovery-manifest",
-             {"target": t["name"], "kind": "versions", "ok": True, "path": rel or "",
+             {"agent": NAME, "target": t["name"], "kind": "versions", "ok": True, "path": rel or "",
               "files": result.get("files") or {}, "truncated": bool(result.get("truncated")),
               "total": result.get("total") or 0})
 
@@ -591,11 +591,11 @@ def _dirtree_and_push(t):
     result, err = C.build_dirtree(t, cap=DIRTREE_CAP)
     if err or not result:
         api_call("POST", "/api/v1/backup/agent/recovery-manifest",
-                 {"target": t["name"], "kind": "dirtree", "ok": False, "error": err or "no result"})
+                 {"agent": NAME, "target": t["name"], "kind": "dirtree", "ok": False, "error": err or "no result"})
         return False, 0, (err or "no result")
     raw = json.dumps(result).encode()
     api_call("POST", "/api/v1/backup/agent/recovery-manifest",
-             {"target": t["name"], "kind": "dirtree", "ok": True,
+             {"agent": NAME, "target": t["name"], "kind": "dirtree", "ok": True,
               "gz_b64": base64.b64encode(gzip.compress(raw)).decode(),
               "entry_count": result.get("count") or 0, "raw_bytes": len(raw), "walked_ts": int(time.time())})
     return True, result.get("count") or 0, None
@@ -608,18 +608,18 @@ def _walk_and_push(t):
     cmd, err = C.build_recovery_walk("deleted", t)
     if err or not cmd:
         api_call("POST", "/api/v1/backup/agent/recovery-manifest",
-                 {"target": t["name"], "kind": "deleted", "ok": False, "error": err or "no command"})
+                 {"agent": NAME, "target": t["name"], "kind": "deleted", "ok": False, "error": err or "no command"})
         return False, 0, (err or "no command")
     rc, so, se = C.run(cmd, timeout=RECOVER_WALK_TIMEOUT)
     if rc != 0:
         e = (se or so).strip()[-500:]
         api_call("POST", "/api/v1/backup/agent/recovery-manifest",
-                 {"target": t["name"], "kind": "deleted", "ok": False, "error": e})
+                 {"agent": NAME, "target": t["name"], "kind": "deleted", "ok": False, "error": e})
         return False, 0, e
     manifest, count = C.reduce_deleted_manifest(so)
     raw = manifest.encode()
     api_call("POST", "/api/v1/backup/agent/recovery-manifest",
-             {"target": t["name"], "kind": "deleted", "ok": True,
+             {"agent": NAME, "target": t["name"], "kind": "deleted", "ok": True,
               "gz_b64": base64.b64encode(gzip.compress(raw)).decode(),
               "entry_count": count, "raw_bytes": len(raw), "walked_ts": int(time.time())})
     return True, count, None

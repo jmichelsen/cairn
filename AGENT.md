@@ -52,7 +52,9 @@ Put the secret in the agent's **`CAIRN_ENROLL_SECRET`**. The access token lives 
 expires (`CAIRN_ACCESS_TTL`, default 24h); the agent refreshes it silently.
 
 **B. Static token (simplest).** Put a fixed token in `CAIRN_API_TOKEN` and list it in the API's
-`CAIRN_AGENT_TOKENS`. No rotation. `install.sh home` uses this for the local agent.
+`CAIRN_AGENT_TOKENS` as `agentname:token` (the agent's `CAIRN_AGENT_NAME`), which binds it to that
+agent. A bare token is still accepted but can act as any agent. No rotation. `install.sh home` uses
+this for the local agent.
 
 ### Managing tokens
 

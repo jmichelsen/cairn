@@ -130,19 +130,31 @@ def _seed_tokens():
         print("[auth] CAIRN_API_TOKEN is no longer used as the admin token; set CAIRN_ADMIN_TOKEN",
               flush=True)
     if adm:
-        seeds.append((_hash(adm), "admin", "bootstrap-admin"))
+        seeds.append((_hash(adm), "admin", "bootstrap-admin", None))
+    # CAIRN_AGENT_TOKENS entries are `agentname:token` (bound: that token can only act as that agent,
+    # like an enrolled one) or a bare `token` (unbound: it can act as any agent; kept for old configs).
+    unbound = 0
     for i, t in enumerate(x.strip() for x in os.environ.get("CAIRN_AGENT_TOKENS", "").split(",") if x.strip()):
-        seeds.append((_hash(t), "agent", f"env-agent-{i}"))
+        name, _sep, tok = t.rpartition(":")
+        name = name.strip() or None
+        unbound += name is None
+        seeds.append((_hash(tok.strip()), "agent", f"env-agent-{i}", name))
+    if unbound:
+        print(f"[auth] {unbound} CAIRN_AGENT_TOKENS entr{'y is' if unbound == 1 else 'ies are'} not bound to an "
+              "agent and can report as any agent; write them as agentname:token, or enroll the agents",
+              flush=True)
     with db() as c:
-        for h, role, label in seeds:
+        for h, role, label, parent in seeds:
             kind = "admin" if role == "admin" else "access"   # env agent tokens are static access
             old = c.execute("SELECT hash FROM auth_tokens WHERE label=?", (label,)).fetchone()
             if old and old[0] != h:
                 c.execute("DELETE FROM auth_tokens WHERE label=?", (label,))
                 print(f"[auth] env token {label} changed: the previous secret is revoked", flush=True)
-            c.execute("INSERT OR IGNORE INTO auth_tokens(hash,role,kind,label,created_ts,active) "
-                      "VALUES(?,?,?,?,?,1)", (h, role, kind, label, now))
-        keep = [lbl for _, _, lbl in seeds if lbl.startswith("env-agent-")]
+            c.execute("INSERT OR IGNORE INTO auth_tokens(hash,role,kind,label,parent,created_ts,active) "
+                      "VALUES(?,?,?,?,?,?,1)", (h, role, kind, label, parent, now))
+            if role == "agent":   # the binding follows the env, like the secret does
+                c.execute("UPDATE auth_tokens SET parent=? WHERE label=?", (parent, label))
+        keep = [lbl for _, _, lbl, _ in seeds if lbl.startswith("env-agent-")]
         c.execute("UPDATE auth_tokens SET active=0 WHERE label LIKE 'env-agent-%' AND active=1"
                   + (f" AND label NOT IN ({','.join('?' * len(keep))})" if keep else ""), keep)
         c.commit()
@@ -193,6 +205,14 @@ def _own(request, name):
     bound = getattr(request.state, "agent_bound", None)
     if bound and name != bound:
         raise HTTPException(403, f"this token belongs to agent '{bound}'")
+
+def _target_by_name(conn, name, agent=None, cols="id"):
+    """The target row for `name`, scoped to `agent` when one is given (targets are unique per (agent,
+    name); a replication pair shares its name). Without an agent, the old name-only pick."""
+    if agent:
+        return conn.execute(f"SELECT {cols} FROM targets WHERE name=? AND agent=?", (name, agent)).fetchone()
+    return conn.execute(f"SELECT {cols} FROM targets WHERE name=? ORDER BY (agent IS NULL), id LIMIT 1",
+                        (name,)).fetchone()
 
 def _whoami(request):
     """The signed-in identity for audit trails: the username for a password session (stored in the
@@ -2117,12 +2137,16 @@ async def recovery_manifest_push(request: Request):
     only walked_ts so it isn't retried until the next interval, preserving any prior good manifest."""
     body = await _json(request)
     target = body.get("target"); kind = body.get("kind") or "deleted"
+    # A token bound to an agent writes only that agent's manifests; an unbound one names its agent
+    # (agents since 0.53.4 send it) or falls back to the name-only pick older agents relied on.
+    bound = getattr(request.state, "agent_bound", None)
+    agent = body.get("agent") or bound
+    _own(request, agent)
     now = int(time.time())
     with db() as conn:
-        r = conn.execute("SELECT id FROM targets WHERE name=? ORDER BY (agent IS NULL), id LIMIT 1",
-                         (target,)).fetchone()
+        r = _target_by_name(conn, target, agent)
         if not r:
-            raise HTTPException(404, f"unknown target '{target}'")
+            raise HTTPException(404, f"unknown target '{target}'" + (f" for agent '{agent}'" if agent else ""))
         if not body.get("ok"):
             conn.execute(
                 "INSERT INTO recovery_manifests(target_id,kind,gz,entry_count,raw_bytes,walked_ts) "
@@ -2147,11 +2171,11 @@ async def recovery_manifest_push(request: Request):
     return {"ok": True, "stored": True}
 
 @app.get("/api/v1/backup/recovery-manifest")
-def recovery_manifest_get(target: str, kind: str = "deleted"):
-    """The dashboard reads a stored manifest (decompressed) to render the recovery browser instantly."""
+def recovery_manifest_get(target: str, kind: str = "deleted", agent: str = None):
+    """The dashboard reads a stored manifest (decompressed) to render the recovery browser instantly.
+    `agent` picks one half of a same-named pair."""
     with db() as conn:
-        r = conn.execute("SELECT id FROM targets WHERE name=? ORDER BY (agent IS NULL), id LIMIT 1",
-                         (target,)).fetchone()
+        r = _target_by_name(conn, target, agent)
         if not r:
             raise HTTPException(404, f"unknown target '{target}'")
         m = conn.execute("SELECT gz, entry_count, raw_bytes, walked_ts FROM recovery_manifests "
@@ -2214,13 +2238,14 @@ def _preview_backup_now(target, r):
     return out
 
 @app.get("/api/v1/backup/actions/preview")
-def preview_action(target: str, action: str, create_snapshot: bool = True, path: str = None):
+def preview_action(target: str, action: str, create_snapshot: bool = True, path: str = None,
+                   agent: str = None):
     """Return the exact argv a click WILL run, rebuilt from the stored target row - so the confirm
     dialog can show it. Read-only: only actions whose build_command has no side effects are previewed;
     the removable 'backup-now' is rebuilt from its stored links with a <mount> placeholder (see
     _preview_backup_now); any remaining action resolves on the agent at run time."""
     with db() as conn:
-        r = conn.execute("SELECT name,type,source,dest,encrypted FROM targets WHERE name=?", (target,)).fetchone()
+        r = _target_by_name(conn, target, agent, "name,type,source,dest,encrypted")
     if not r:
         raise HTTPException(404, f"unknown target '{target}'")
     if action == "backup-now" and r["type"] == "removable":
@@ -3076,6 +3101,7 @@ async function previewCmd(b){
   var q='/api/v1/backup/actions/preview?target='+encodeURIComponent(b.target)+'&action='+encodeURIComponent(b.action);
   if(b.create_snapshot!=null) q+='&create_snapshot='+b.create_snapshot;
   if(b.path!=null) q+='&path='+encodeURIComponent(b.path);
+  if(b.agent) q+='&agent='+encodeURIComponent(b.agent);
   try{ var j=await (await fetch(q)).json(); return j.cmd||j.note||j.error||''; }catch(e){ return ''; }
 }
 // ---- custom modal + toast (replaces native confirm/alert/prompt) ----
