@@ -486,7 +486,8 @@ def test_aide_card_lists_changes_with_accept_for_admin_only():
     assert "/etc/hosts" in admin and ">Accept<" in admin and "Accept all (1)" in admin
     assert ">Acknowledge<" not in admin            # Accept is the acknowledgement on this card
     ro = api._card(r, can_act=False, viewer=True)
-    assert "/etc/hosts" in ro and ">Accept<" not in ro and "Accept all" not in ro
+    assert "/etc/hosts" not in ro and ">Accept<" not in ro and "Accept all" not in ro   # S6: count only
+    assert "1 unreviewed change" in ro
 
 
 def test_aide_accept_is_allowed_action():
@@ -816,3 +817,87 @@ def test_report_prunes_only_its_own_agents_old_rows():
         def has_old(tid):
             return conn.execute("SELECT 1 FROM status WHERE target_id=? AND ts=?", (tid, old)).fetchone()
         assert has_old(mine) is None and has_old(theirs) is not None
+
+
+# ---- S6 (2026-12-08 review): a read-only viewer sees no file names or action output --------------
+def _viewer_tok(tag):
+    with api.db() as conn:
+        conn.execute("INSERT OR IGNORE INTO auth_tokens(hash,role,kind,label,created_ts,active) "
+                     "VALUES(?,'viewer','access',?,1,1)", (api._hash(f"viewer-{tag}"), f"viewer-{tag}"))
+        conn.commit()
+    return f"viewer-{tag}"
+
+
+def _as(role):
+    r = _req("/x")
+    r.state.role = role
+    return r
+
+
+def test_viewer_cannot_read_recovery_manifests():
+    tok = _viewer_tok("s6m")
+    assert _gate("/api/v1/backup/recovery-manifest", tok) == 403
+    assert _gate("/api/v1/backup/recovery-manifest", "test-admin-token") == 200
+    assert _gate("/api/v1/backup/health", tok) == 200          # the status view still works
+
+
+def test_viewer_gets_action_state_and_times_but_no_output_or_paths():
+    tid = _seed_local("PicsS6", "tank/PicsS6", "homeS6")
+    with api.db() as conn:
+        iid = conn.execute(
+            "INSERT INTO intents(target_id,action,opts,state,requested_by,created_ts,result,result_ts) "
+            "VALUES(?,'restore',?, 'done','ui:admin',5,?,9) RETURNING id",
+            (tid, json.dumps({"path": "/tank/PicsS6/kids/secret.jpg", "mirror": True}),
+             json.dumps({"ok": True, "output": "restored /tank/PicsS6/kids/secret.jpg"}))).fetchone()[0]
+        conn.commit()
+    for got in (api.get_action(iid, _as("viewer")),
+                [a for a in api.list_actions(_as("viewer"), target="PicsS6")["actions"] if a["id"] == iid][0]):
+        assert "secret.jpg" not in json.dumps(got)
+        assert got["state"] == "done" and got["result_ts"] == 9 and got["action"] == "restore"
+        assert got["result"] is None and "requested_by" not in got
+        assert json.loads(got["opts"]) == {"mirror": True}
+    assert "secret.jpg" in api.get_action(iid, _as("admin"))["result"]
+
+
+def test_viewer_gets_links_without_folder_names():
+    with api.db() as conn:
+        api._link_confirm(conn, "homeS6", "usbS6", "PicsS6L", "cairn/home/Kids-Folder", 1)
+    v = api.removable_links_list(_as("viewer"), removable="usbS6")["links"]
+    assert v and "Kids-Folder" not in json.dumps(v)
+    a = api.removable_links_list(_as("admin"), removable="usbS6")["links"]
+    assert a[0]["dest_subpath"] == "cairn/home/Kids-Folder"
+
+
+def test_viewer_status_and_cards_hide_aide_and_pool_error_paths():
+    aide = {"name": "aideS6", "type": "aide", "severity": "WARN", "agent": "a",
+            "detail_json": json.dumps({"aide_pending": [{"path": "/home/kid/diary.txt", "kind": "changed",
+                                                         "first": "2026-12-01"}], "aide_total": 1})}
+    h = api._aide_html(aide, can_act=True, viewer=True)
+    assert "diary.txt" not in h and "1 unreviewed change" in h
+    assert "diary.txt" in api._aide_html(aide, can_act=True, viewer=False)
+    ef = {"items": [{"dataset": "tank/docs", "path": "taxes-2026.pdf", "live": True}]}
+    pool = _row("mcz", scrub={"scrub_errors": 1, "error_files": ef})
+    assert "taxes-2026.pdf" not in api._pool_errors_html(pool, viewer=True)
+    assert "taxes-2026.pdf" in api._pool_errors_html(pool)
+    d = api._detail_for_viewer({"aide_pending": [{"path": "/x/diary.txt"}],
+                                "scrub": {"scrub_errors": 1, "error_files": ef}})
+    assert "diary.txt" not in json.dumps(d) and "taxes" not in json.dumps(d)
+    assert d["scrub"]["error_files"]["count"] == 1 and d["scrub"]["scrub_errors"] == 1
+
+
+def test_viewer_removable_card_shows_no_folder_names():
+    with api.db() as conn:
+        conn.execute("INSERT INTO targets(name,type,source,dest,agent,enabled) VALUES('usbS6c','removable','','','homeS6c',1)")
+        api._link_confirm(conn, "homeS6c", "usbS6c", "PicsS6c", "cairn/home/SubFolderX", 1)
+        meta = {"census": {"pct": 0.5, "add": 1, "update": 0, "delete": 0, "bytes_add": 10,
+                           "by_folder": [{"folder": "KidsPhotosY", "add": 1, "update": 0, "delete": 0}],
+                           "src_folders": ["TaxesZ"]}}
+        conn.execute("UPDATE removable_links SET meta_json=?, excludes=?, last_backup_ts=5 WHERE removable='usbS6c'",
+                     (json.dumps(meta), json.dumps(["/PrivateW"])))
+        conn.commit()
+    row = {"name": "usbS6c", "type": "removable", "agent": "homeS6c", "detail_json": "{}"}
+    admin = api._removable_links_html(row, viewer=False)
+    assert all(x in admin for x in ("SubFolderX", "KidsPhotosY", "TaxesZ", "PrivateW"))
+    ro = api._removable_links_html(row, viewer=True)
+    assert not any(x in ro for x in ("SubFolderX", "KidsPhotosY", "TaxesZ", "PrivateW"))
+    assert "PicsS6c" in ro and "50%" in ro       # what is linked and how well it matches still shows

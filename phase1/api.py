@@ -58,7 +58,8 @@ import hashlib as _hashlib, secrets as _secrets
 AGENT_PATHS = ("/api/v1/backup/report", "/api/v1/backup/intents",
                "/api/v1/backup/agent/")  # agent-only: report, intents/{id}/result, recovery walk push/due
 ADMIN_ONLY_PATHS = ("/api/v1/backup/tokens", "/api/v1/backup/pair", "/pair",
-                    "/api/v1/backup/log", "/log")   # the debug log shows every account's actions
+                    "/api/v1/backup/log", "/log",   # the debug log shows every account's actions
+                    "/api/v1/backup/recovery-manifest")   # deleted-file and version lists: file names
 EVENT_PATHS = ("/api/v1/backup/events",)   # crash reports and failed requests: any signed-in client  # sensitive even on GET - never for a viewer
 # A dedicated, single-purpose secret CI uses to push pipeline status to /api/v1/ci/status. Scoped to
 # ONLY that route (compared in-handler), so it can set a badge but do nothing else - safe to hand to
@@ -1072,12 +1073,29 @@ def unhide_target(tid: int):
         conn.commit()
     return {"ok": True, "shown": {"agent": row["agent"], "name": row["name"]}}
 
+def _detail_for_viewer(d):
+    """A status detail without the file names in it (S6): AIDE's changed paths and the files a pool's
+    errors are in become counts."""
+    d = dict(d)
+    if "aide_pending" in d:
+        d["aide_pending"] = []
+    sc = d.get("scrub")
+    if isinstance(sc, dict) and isinstance(sc.get("error_files"), dict):
+        ef = sc["error_files"]
+        d["scrub"] = dict(sc, error_files={k: v for k, v in ef.items() if k != "items"}
+                          | {"count": len(ef.get("items") or [])})
+    return d
+
 @app.get("/api/v1/backup/status")
-def status():
+def status(request: Request):
+    viewer = _is_viewer(request)
     with db() as conn:
         rows = latest_status(conn)
     for r in rows:
         r["detail"] = json.loads(r.get("detail_json") or "{}")
+        if viewer:
+            r["detail"] = _detail_for_viewer(r["detail"])
+            r["detail_json"] = json.dumps(r["detail"])
     rows.sort(key=lambda r: SEV_ORDER.get(r["severity"], 9))
     return {"targets": rows}
 
@@ -1919,9 +1937,28 @@ async def create_action(request: Request):
     return {"id": iid, "state": "pending", "target": target, "action": action,
             "agent": r["agent"], "opts": opts}
 
+# What a read-only viewer sees of an action: what ran, on which card, and when. Not its output, its
+# paths, its options or who asked (command output and restore paths carry file and folder names).
+_VIEWER_ACTION_COLS = ("id", "target", "action", "state", "created_ts", "claimed_ts", "result_ts")
+_VIEWER_ACTION_FLAGS = ("mirror", "dryrun")
+
+def _is_viewer(request):
+    return getattr(request.state, "role", None) == "viewer"
+
+def _action_for_viewer(r):
+    try:
+        o = json.loads(r.get("opts") or "{}")
+    except (ValueError, TypeError):
+        o = {}
+    out = {k: r.get(k) for k in _VIEWER_ACTION_COLS}
+    out["opts"] = json.dumps({k: True for k in _VIEWER_ACTION_FLAGS if o.get(k)})
+    out["result"] = None
+    return out
+
 @app.get("/api/v1/backup/actions")
-def list_actions(limit: int = 20, target: str = None):
-    """Recent intents, newest first. Pass ?target=<name> for one card's action history."""
+def list_actions(request: Request, limit: int = 20, target: str = None):
+    """Recent intents, newest first. Pass ?target=<name> for one card's action history. A viewer gets
+    state and times only (_action_for_viewer)."""
     with db() as conn:
         if target:
             rows = [dict(r) for r in conn.execute(
@@ -1931,6 +1968,8 @@ def list_actions(limit: int = 20, target: str = None):
             rows = [dict(r) for r in conn.execute(
                 "SELECT i.*, t.name AS target FROM intents i LEFT JOIN targets t ON t.id=i.target_id "
                 "ORDER BY i.created_ts DESC LIMIT ?", (limit,)).fetchall()]
+    if _is_viewer(request):
+        rows = [_action_for_viewer(r) for r in rows]
     return {"actions": rows}
 
 # ---------------- removable drive <-> dataset links (discovery + confirm) --------------
@@ -2098,10 +2137,15 @@ async def agent_removable_links_push(request: Request):
         return {"ok": True, "links": _links_for(conn, removable=removable, agent=agent)}
 
 @app.get("/api/v1/backup/removable-links")
-def removable_links_list(removable: str = None):
-    """All links (confirmed + suggested) for the dashboard. (auth: admin/viewer via middleware)"""
+def removable_links_list(request: Request, removable: str = None):
+    """All links (confirmed + suggested) for the dashboard. (auth: admin/viewer via middleware) A viewer
+    does not get the drive's folder names, excludes or discovery details."""
     with db() as conn:
-        return {"links": _links_for(conn, removable=removable)}
+        links = _links_for(conn, removable=removable)
+    if _is_viewer(request):
+        for L in links:
+            L.update(dest_subpath="", excludes="[]", meta_json=None)
+    return {"links": links}
 
 @app.post("/api/v1/backup/removable-links")
 async def removable_links_confirm(request: Request):
@@ -2374,13 +2418,13 @@ def preview_action(target: str, action: str, create_snapshot: bool = True, path:
     return {"cmd": " ".join(cmd)} if not err else {"cmd": None, "error": err}
 
 @app.get("/api/v1/backup/actions/{iid}")
-def get_action(iid: int):
+def get_action(iid: int, request: Request):
     with db() as conn:
         r = conn.execute("SELECT i.*, t.name AS target FROM intents i "
                          "LEFT JOIN targets t ON t.id=i.target_id WHERE i.id=?", (iid,)).fetchone()
     if not r:
         raise HTTPException(404, "no such action")
-    return dict(r)
+    return _action_for_viewer(dict(r)) if _is_viewer(request) else dict(r)
 
 # ---------------- enrollment (two-tier): agent trades its enroll secret for an access token ----
 # Authenticated by the enrollment SECRET itself (not admin/agent role) - see middleware bypass.
@@ -4494,7 +4538,8 @@ def _removable_links_html(r, viewer=False):
     linked = {L["dataset"] for L in links}
     out = []
     for L in links:
-        full = _esc(srcmap.get(L["dataset"]) or L["dataset"]); sub = _esc(L["dest_subpath"]); lid = int(L["id"])
+        full = _esc(srcmap.get(L["dataset"]) or L["dataset"]); lid = int(L["id"])
+        sub = "the drive" if viewer else _esc(L["dest_subpath"])   # a viewer sees no folder names (S6)
         ds_js = _esc(L["dataset"]); dsj = _js(L["dataset"]); confirmed = bool(L["confirmed"])
         try:
             meta = json.loads(L.get("meta_json") or "{}")
@@ -4506,6 +4551,9 @@ def _removable_links_html(r, viewer=False):
             excl = []
         exnames = [e.lstrip("/") for e in excl]; exset = set(exnames)
         cen = meta.get("census") or {}
+        if viewer:   # the census counts stay; its folder names, the excludes and the folder table do not
+            exnames, exset = [], set()
+            cen = {k: v for k, v in cen.items() if k not in ("by_folder", "src_folders")}
         # per-link state: size/mount of the SOURCE (from zfs, in the census), whether this is a fresh
         # link (never synced), and its per-dataset mirror flag.
         src_bytes = cen.get("src_bytes"); src_mounted = cen.get("src_mounted", True); src_locked = cen.get("src_locked", False)
@@ -4658,12 +4706,17 @@ def _subtitle(path_html, metas=()):
                 + '</div>') if items else ""
     return f'<div class=src>{path_row}{meta_row}</div>' if (path_row or meta_row) else ""
 
-def _pool_errors_html(r):
+def _pool_errors_html(r, viewer=False):
     """Pool card body: which files the pool's errors are in (from `zpool status -v`, grouped per file),
-    and the note left when the errors were accepted. Empty when the pool has no errors on record."""
+    and the note left when the errors were accepted. Empty when the pool has no errors on record. A
+    viewer gets the number of files, not their names."""
     sc = (json.loads(r.get("detail_json") or "{}").get("scrub") or {})
     ef, acc = sc.get("error_files") or {}, sc.get("accepted") or {}
     out = ""
+    if viewer and ef.get("items"):
+        k = len(ef["items"])
+        out = f'<div class=am>Errors are in {k} file{"s" if k != 1 else ""}; sign in as an admin to see which.</div>'
+        ef = {}
     for x in ef.get("items") or []:
         where = []
         if x.get("live"): where.append("live file")
@@ -4700,6 +4753,10 @@ def _aide_html(r, can_act, viewer):
     if not rows:
         return ""
     n = _esc(r["name"]); nj = _js(r["name"]); out = ""
+    if viewer:   # paths are file names: a viewer gets the count only (S6)
+        k = d.get("aide_total", len(rows))
+        return (f'<div class=aidelist><div class=am>{k} unreviewed change{"s" if k != 1 else ""}; '
+                f'sign in as an admin to see the paths.</div></div>')
     for x in rows:
         p = x.get("path") or ""
         btn = "" if (viewer or not can_act) else (
@@ -4797,7 +4854,7 @@ def _card(r, can_act, viewer=False, cid=""):
     return (f'<div class="card {card_cls}"{idattr} data-t="{n}"><div class="ch"><span class="cn">{title}{_tier_badge(r.get("tier"))}</span>'
             f'<span class="chr"><span class="cbusy" data-tip="action running"></span>'
             f'<span class="cs">{cs_text}</span></span></div>{src_html}{sched_html}{mr_html}{scrub_html}{why_html}'
-            f'{_aide_html(r, can_act, viewer)}{_pool_errors_html(r)}{ack_html}{_acts(r, can_act, viewer)}{_removable_links_html(r, viewer)}'
+            f'{_aide_html(r, can_act, viewer)}{_pool_errors_html(r, viewer)}{ack_html}{_acts(r, can_act, viewer)}{_removable_links_html(r, viewer)}'
             f'{hist_html}{log_html}{hide_html}</div>')
 
 def _heatmap(order_names):
