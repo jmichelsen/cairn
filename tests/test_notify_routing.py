@@ -140,3 +140,14 @@ def test_flush_restores_spool_when_send_fails(tmp_path):
 
 if __name__ == "__main__":
     sys.exit(subprocess.call(["pytest", "-q", __file__]))
+
+
+# ---- S10 (2026-12-08 review): a name with a newline cannot add a mail header ----
+
+def test_newline_in_title_cannot_add_a_header(tmp_path):
+    env, captured, _state = _env(tmp_path)
+    _run(env, "CRIT", "pool\nBcc: attacker@evil.example\r\nX-Evil: 1: CRIT", "body", "k-s10")
+    msg = _sent(captured)
+    headers = msg.split("\n\n", 1)[0].splitlines()
+    assert not any(h.startswith(("Bcc:", "X-Evil:")) for h in headers)
+    assert any(h.startswith("Subject: [cairn:CRIT] pool Bcc: attacker@evil.example") for h in headers)

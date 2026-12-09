@@ -36,7 +36,9 @@ log() { printf '%s [notify:%s] %s\n' "$(date '+%F %T')" "$SEV" "$*" >>"$LOG" 2>/
 
 # --- shared email transport: _transport SUBJECT BODY  -> emails, returns transport exit status ---
 _transport() {
-  local subj="$1" body="$2"
+  # No CR/LF/control characters in the subject: it is a header, and a newline would add another one.
+  local subj body="$2"
+  subj="$(printf '%s' "$1" | tr '\000-\037\177' ' ')"
   local from="${MAIL_FROM:-cairn@$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo localhost)}"
   local msg
   msg="$(printf 'From: %s\nTo: %s\nSubject: %s\nContent-Type: text/plain; charset=UTF-8\n\n%s\n' \

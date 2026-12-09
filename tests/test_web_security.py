@@ -138,3 +138,39 @@ def test_password_check_runs_in_a_worker_thread(monkeypatch):
     monkeypatch.setattr(api, "_verify_user", lambda *a: seen.append(on_loop()) or real(*a))
     assert _try(_web(), "s5thread", PW) == "/"
     assert seen == [False]          # no event loop in this thread: the hash did not block the server
+
+
+# ---- S8: sign out ends the session on the server -------------------------------------------------
+def test_sign_out_deletes_the_session_row():
+    _user("s8user")
+    w = _web()
+    r = w.post("/login", data={"username": "s8user", "password": PW})
+    tok = r.cookies.get("bm_token") or r.headers["set-cookie"].split("bm_token=")[1].split(";")[0].strip('"')
+    assert api._lookup_role(tok) == "viewer"
+    w.cookies.set("bm_token", tok); w.post("/logout")
+    assert api._lookup_role(tok) is None
+
+
+def test_sign_out_after_a_token_sign_in_leaves_the_token_alone():
+    api._seed_tokens()
+    w = _web()
+    w.cookies.set("bm_token", "test-admin-token"); w.post("/logout")
+    assert api._lookup_role("test-admin-token") == "admin"
+
+
+# ---- S12: the audit name comes from the token, not the request body ------------------------------
+def test_requested_by_cannot_be_forged():
+    import json
+    api._seed_tokens()
+    with api.db() as c:
+        tid = c.execute("INSERT INTO targets(name,type,source,agent,enabled) "
+                        "VALUES('s12pool','zfs-local','tank/s12',?,1) RETURNING id", ("s12agent",)).fetchone()[0]
+        c.execute("INSERT OR REPLACE INTO agents(name,can_execute,last_report_ts) VALUES('s12agent',1,1)")
+        c.commit()
+    r = _web().post("/api/v1/backup/actions", headers={"x-backup-token": "test-admin-token"},
+                    content=json.dumps({"target": "s12pool", "action": "snapshot",
+                                        "requested_by": "ui:someone-else"}))
+    assert r.status_code == 200, r.text
+    with api.db() as c:
+        who = c.execute("SELECT requested_by FROM intents WHERE target_id=? ORDER BY id DESC", (tid,)).fetchone()[0]
+    assert who == "ui:bootstrap-admin"

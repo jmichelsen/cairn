@@ -520,7 +520,15 @@ async def login_submit(request: Request):
     return RedirectResponse("/login?bad=1", status_code=302)
 
 @app.post("/logout")
-def logout():
+def logout(request: Request):
+    """Sign out ends the session on the server too: a password sign-in's session row is deleted, so a
+    copied cookie stops working. A token pasted at sign-in (an admin or share token) is not revoked:
+    it is the credential itself, and other browsers may use it."""
+    tok = request.cookies.get("bm_token", "")
+    if tok:
+        with db() as c:
+            c.execute("DELETE FROM auth_tokens WHERE hash=? AND kind='session'", (_hash(tok),))
+            c.commit()
     r = RedirectResponse("/login", status_code=302)
     r.delete_cookie("bm_token")
     return r
@@ -1236,6 +1244,10 @@ async def _json(request):
     except Exception:
         raise HTTPException(400, "invalid JSON body")
 
+def _one_line(s):
+    """Control characters (CR, LF, tabs, ...) become spaces: for anything that ends up in a header."""
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(s or "")).strip()
+
 def dispatch_alert(sev, title, body, key, info_email=False, force_gotify=False, cooldown=None):
     """Central alerting - the API is the only place email/Gotify go out (agents carry no creds).
     force_gotify: push to Gotify even for a WARN/INFO (used by the removable 2nd-leg reminder + its
@@ -1252,6 +1264,9 @@ def dispatch_alert(sev, title, body, key, info_email=False, force_gotify=False, 
         env["NOTIFY_FORCE_GOTIFY"] = "1"
     if cooldown is not None:
         env["NOTIFY_COOLDOWN"] = str(int(cooldown))
+    # The title becomes a mail Subject: header and carries agent-supplied names, so no line breaks
+    # (a newline there could add a Bcc:). notify.sh strips them too; this covers any other transport.
+    title = _one_line(title); key = _one_line(key)
     try:
         subprocess.run(["bash", NOTIFY_SH, sev, title, body or sev, key], env=env, timeout=30)
     except Exception:
@@ -1832,10 +1847,9 @@ async def intent_progress(iid: int, request: Request):
 async def create_action(request: Request):
     body = await _json(request)
     target = body.get("target"); action = body.get("action")
-    requested_by = body.get("requested_by", "ui")
+    # Audit trail: always the signed-in account (session user or token label), never the body's word.
     who = _whoami(request)
-    if who and requested_by == "ui":
-        requested_by = f"ui:{who}"     # audit trail: which account queued it (session user or token label)
+    requested_by = f"ui:{who}" if who else "ui"
     if action not in ALLOWED_ACTIONS:
         raise HTTPException(400, f"action must be one of {sorted(ALLOWED_ACTIONS)}")
     # options carried to the agent (it builds the command from its trusted config + these).
