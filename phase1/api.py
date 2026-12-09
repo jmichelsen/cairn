@@ -684,6 +684,24 @@ def _init_db():
                 source TEXT DEFAULT 'cairn',
                 PRIMARY KEY (serial, day))""")
             _backfill_smart_daily(c)
+            # Restore drills: one row per drill of one copy of one dataset (agent-run, see drill.py).
+            # dataset = the source dataset; copy = the destination dataset, or "removable:<drive>".
+            # A repeat of the same non-pass outcome only moves seen_ts, so a drive that stays unplugged
+            # is one row, not one a day. Passes and changes of outcome are kept as history.
+            c.execute("""CREATE TABLE IF NOT EXISTS restore_drills (
+                id          INTEGER PRIMARY KEY,
+                agent       TEXT NOT NULL,
+                dataset     TEXT NOT NULL,
+                copy        TEXT NOT NULL,
+                kind        TEXT NOT NULL,
+                target      TEXT,
+                status      TEXT NOT NULL,
+                files       INTEGER,
+                bytes       INTEGER,
+                detail_json TEXT,
+                ts          INTEGER NOT NULL,
+                seen_ts     INTEGER NOT NULL)""")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_restore_drills ON restore_drills(agent, dataset, copy, ts)")
             # CI pipeline status broker: one row per badge name (e.g. 'tests', 'deploy'), latest wins.
             # CI pushes here (POST /api/v1/ci/status); /badge/{name}.svg renders it. Lets the private
             # GitLab pipelines surface their status publicly without making the pipelines public.
@@ -1168,6 +1186,7 @@ def scorecard():
             cur = removable_fresh.get(L["dataset"])
             if cur is None or lb > cur[1]:
                 removable_fresh[L["dataset"]] = (fresh, lb)
+        drills = _drill_summary(conn)
     tiera = [r for r in rows if r["type"] == "zfs-repl" and (r["tier"] == "A")]
     # Group by SOURCE dataset: one dataset may have several repl targets (off-site vault + a local 2nd
     # copy), and 3-2-1 is a property of the DATASET, not of one replication relationship. Union the
@@ -1212,9 +1231,18 @@ def scorecard():
             card["note"] = "NO off-site copy - no remote vault holds this dataset yet"
         elif copies < 3:
             card["note"] = "off-site copy present; needs a 3rd copy for full 3-2-1"
+        # The fourth line: has a copy of this dataset been read back? Separate from pass_321, which
+        # stays the plain 3-2-1 count (see _drill_view for the states). No file names in here.
+        rv = _drill_view([drills.get((a, src)) for a in {r.get("agent") or "" for r in group}], now, viewer=True)
+        card["restore"] = {k: rv[k] for k in ("state", "line", "proven_ts", "days", "copy", "files", "copies")}
         cards.append(card)
     overall = all(c["pass_321"] for c in cards) if cards else False
+    proven = [c for c in cards if c["restore"]["state"] == "proven"]
+    days = [c["restore"]["days"] for c in cards if c["restore"]["days"] is not None]
     return {"pass": overall, "cards": cards,
+            "restore": {"proven": len(proven), "total": len(cards),
+                        "failed": sum(1 for c in cards if c["restore"]["state"] == "failed"),
+                        "oldest_days": max(days) if days and len(days) == len(cards) else None},
             "explain": "3-2-1 = >=3 copies, >=2 media, >=1 off-site. A dataset counts as off-site once "
                        "a remote vault holds its replica (a different agent reports the destination)."}
 
@@ -1271,7 +1299,8 @@ ALLOWED_ACTIONS = {"snapshot", "sync", "scrub", "pull", "backup-now", "removable
                    "recover-versions",   # folder-wide file version history (enumerate + batch httm)
                    "recover-dirtree",    # cheap folder tree (os.scandir dirs) that seeds the browser
                    "aide-accept",        # acknowledge AIDE pending integrity change(s)
-                   "pool-accept"}        # accept a pool's current error counts as its alert baseline
+                   "pool-accept",        # accept a pool's current error counts as its alert baseline
+                   "restore-drill"}      # read a few files back from a copy and compare (read-only)
 STATUS_INGEST_COLS = ["snap_age_src_s","snap_age_dst_s","repl_lag_s","pool_health","pool_cap_pct",
     "last_scrub_ts","usedbysnapshots","compressratio","key_status","archive_count","dedup_ratio",
     "logical_size","physical_size","last_check_ts","last_check_result","lock_state","handler_type",
@@ -1928,6 +1957,8 @@ async def create_action(request: Request):
             raise HTTPException(400, "aide-accept only valid for aide targets")
         if action == "pool-accept" and (r["type"] != "zfs-local" or "/" in (r["source"] or "/")):
             raise HTTPException(400, "pool-accept only valid for a pool-root zfs-local target")
+        if action == "restore-drill" and r["type"] not in ("zfs-repl", "removable"):
+            raise HTTPException(400, "restore-drill only valid for a zfs-repl or removable target")
         if action == "recover-walk" and r["type"] != "zfs-local":
             raise HTTPException(400, "recover-walk only valid for zfs-local targets")
         if action == "pull" and r["type"] != "zfs-local":
@@ -1967,7 +1998,7 @@ async def create_action(request: Request):
         # action and path) is already pending/claimed, reuse it instead of piling up a backlog. Restore is
         # excluded (each is a distinct copy).
         if action in ("recover-points", "recover-search", "recover-deleted", "recover-versions",
-                      "recover-walk", "recover-dirtree"):
+                      "recover-walk", "recover-dirtree", "restore-drill"):
             want_path = opts.get("path") or ""
             for e in conn.execute(
                     "SELECT id, opts FROM intents WHERE target_id=? AND action=? "
@@ -2290,6 +2321,221 @@ def removable_links_delete(lid: int):
     return {"ok": True}
 
 # ---------------- recovery manifests: agent-walked "deleted files" cache per dataset --------------
+# ---------------- restore drill: prove a copy can be read back ----------------
+# The agent restores a few random files from each copy it can read (a local replica, a removable drive)
+# into scratch space and compares them with the source (phase1/drill.py). Here: which copies are due,
+# the results, and what the cards and the scorecard say about them. Read-only on the agent's side.
+DRILL_INTERVAL_D = int(os.environ.get("CAIRN_DRILL_INTERVAL_D", "30"))   # a passed copy is drilled again after this
+DRILL_RETRY_H = int(os.environ.get("CAIRN_DRILL_RETRY_H", "24"))         # a copy that didn't pass is retried after this
+DRILL_STALE_D = int(os.environ.get("CAIRN_DRILL_STALE_D", str(DRILL_INTERVAL_D + 15)))  # "proven" turns amber after this
+DRILL_STATUSES = ("pass", "mismatch", "unreachable", "error")
+
+def _days_ago(days):
+    return "today" if days <= 0 else "1 day ago" if days == 1 else f"{days} days ago"
+
+def _drill_summary(conn, agent=None):
+    """{(agent, dataset): {"copies": {copy: its newest row}, "passes": {copy: its newest pass},
+    "proven": the newest pass of any copy, or None}}."""
+    q = "SELECT * FROM restore_drills" + (" WHERE agent=?" if agent else "") + " ORDER BY ts, id"
+    out = {}
+    for r in conn.execute(q, (agent,) if agent else ()).fetchall():
+        r = dict(r)
+        try:
+            r["detail"] = json.loads(r.pop("detail_json") or "{}")
+        except (ValueError, TypeError):
+            r["detail"] = {}
+        s = out.setdefault((r["agent"], r["dataset"]), {"copies": {}, "passes": {}, "proven": None})
+        s["copies"][r["copy"]] = r
+        if r["status"] == "pass":
+            s["proven"] = s["passes"][r["copy"]] = r
+    return out
+
+def _drill_view(summaries, now=None, viewer=False):
+    """What to say about one dataset's drills. state: failed (the newest drill of some copy did not
+    match), proven (a pass within DRILL_STALE_D), stale (a pass, but older), never. `line` is the
+    sentence for the card and the scorecard. A viewer gets counts, never file names (S6)."""
+    now = now or int(time.time())
+    copies = {}; proven = None
+    for s in summaries:
+        if not s:
+            continue
+        copies.update(s["copies"])
+        if s["proven"] and (proven is None or s["proven"]["ts"] > proven["ts"]):
+            proven = s["proven"]
+    v = {"state": "never", "proven_ts": None, "days": None, "copy": None, "files": None, "bytes": None,
+         "snapshot": None, "failed": None, "blocked": None, "copies": []}
+    for c in sorted(copies.values(), key=lambda c: c["copy"]):
+        v["copies"].append({"copy": c["copy"], "kind": c["kind"], "status": c["status"], "ts": c["ts"],
+                            "seen_ts": c["seen_ts"], "files": c["files"], "bytes": c["bytes"],
+                            "reason": c["detail"].get("reason")})
+    if proven:
+        v.update(proven_ts=proven["ts"], days=max(0, (now - proven["ts"]) // DAY), copy=proven["copy"],
+                 files=proven["files"], bytes=proven["bytes"], snapshot=proven["detail"].get("snapshot"),
+                 state="proven" if now - proven["ts"] <= DRILL_STALE_D * DAY else "stale")
+    failed = [c for c in copies.values() if c["status"] == "mismatch"]
+    if failed:
+        f = max(failed, key=lambda c: c["seen_ts"]); bad = f["detail"].get("bad") or []
+        v["state"] = "failed"
+        v["failed"] = {"copy": f["copy"], "ts": f["ts"], "seen_ts": f["seen_ts"], "bad": len(bad),
+                       "checked": f["detail"].get("checked") or len(bad),
+                       "paths": [] if viewer else [{"path": b.get("path"), "why": b.get("why")} for b in bad]}
+    blocked = [c for c in copies.values() if c["status"] in ("unreachable", "error")]
+    if blocked:
+        b = max(blocked, key=lambda c: c["seen_ts"])
+        v["blocked"] = {"copy": b["copy"], "ts": b["seen_ts"], "reason": b["detail"].get("reason") or b["status"]}
+    if v["state"] == "failed":
+        f = v["failed"]
+        v["line"] = (f"restore drill FAILED {_days_ago(max(0, (now - f['seen_ts']) // DAY))}: {f['bad']} of "
+                     f"{f['checked']} files read back from {f['copy']} did not match")
+    elif proven:
+        v["line"] = f"restore last proven {_days_ago(v['days'])}"
+    elif v["blocked"]:
+        v["line"] = f"restore never proven: {v['blocked']['copy']}: {v['blocked']['reason']}"
+    else:
+        v["line"] = "restore never proven"
+    return v
+
+def _tier_a_sources(conn, agent):
+    return {r["source"] for r in conn.execute(
+        "SELECT source FROM targets WHERE agent=? AND enabled=1 AND type='zfs-repl' AND tier='A' "
+        "AND source IS NOT NULL", (agent,)).fetchall()}
+
+@app.get("/api/v1/backup/agent/drill-due")
+def drill_due(agent: str):
+    """The copies this agent should drill now: each tier-A dataset's local replica, and its folder on a
+    confirmed removable drive. A copy another agent holds is not listed (this agent can't read it).
+    Due = no pass within DRILL_INTERVAL_D. `retry_ts` is when a copy that did not pass may be tried
+    again; the agent tries a removable drive sooner if it has just been plugged in. (auth: agent)"""
+    now = int(time.time()); out = []
+    with db() as conn:
+        summ = _drill_summary(conn, agent)
+        far = {(p["r_agent"], p["r_name"]) for p in _pair_rows(conn)}
+        def state(dataset, copy):
+            s = summ.get((agent, dataset)) or {"copies": {}, "passes": {}}
+            last = s["copies"].get(copy)
+            lp = s["passes"][copy]["ts"] if copy in s["passes"] else None
+            if lp is not None and now - lp < DRILL_INTERVAL_D * DAY:
+                return None
+            return {"last_ts": last["seen_ts"] if last else None, "last_status": last["status"] if last else None,
+                    "last_pass_ts": lp,
+                    "retry_ts": (last["seen_ts"] + DRILL_RETRY_H * 3600) if last and last["status"] != "pass" else 0}
+        for t in conn.execute(
+                "SELECT name, source, dest FROM targets WHERE agent=? AND enabled=1 AND type='zfs-repl' "
+                "AND tier='A' AND source IS NOT NULL AND dest IS NOT NULL AND dest<>''", (agent,)).fetchall():
+            if (agent, t["name"]) in far:
+                continue
+            st = state(t["source"], t["dest"])
+            if st:
+                out.append(dict(st, kind="zfs", target=t["name"]))
+        tier_a = _tier_a_sources(conn, agent)
+        for L in _links_for(conn, agent=agent, confirmed_only=True):
+            row = _target_by_name(conn, L["dataset"], agent, "source")
+            src = row["source"] if row else None
+            if not src or src not in tier_a:
+                continue
+            st = state(src, f"removable:{L['removable']}")
+            if st:
+                out.append(dict(st, kind="removable", target=L["removable"], dataset=L["dataset"],
+                                dest_subpath=L["dest_subpath"]))
+    out.sort(key=lambda c: (c["last_ts"] is not None, c["last_ts"] or 0))   # never tried first, then oldest
+    return {"copies": out, "interval_d": DRILL_INTERVAL_D}
+
+def _clean_drill_result(res):
+    """An agent's drill result, cut down to known fields and sizes before it is stored."""
+    def num(k):
+        try:
+            return max(0, int(res.get(k) or 0))
+        except (TypeError, ValueError):
+            return 0
+    d = {"checked": num("checked"), "skipped": num("skipped"), "partial": num("partial")}
+    bad = res.get("bad") if isinstance(res.get("bad"), list) else []
+    d["bad"] = [{"path": _one_line(b.get("path"))[:400], "why": _one_line(b.get("why"))[:200]}
+                for b in bad[:20] if isinstance(b, dict)]
+    for k, cap in (("reason", 300), ("snapshot", 200)):
+        if res.get(k):
+            d[k] = _one_line(res[k])[:cap]
+    for k in ("snap_ts", "secs"):
+        if isinstance(res.get(k), (int, float)) and not isinstance(res.get(k), bool):
+            d[k] = res[k]
+    return num("files"), num("bytes"), d
+
+@app.post("/api/v1/backup/agent/drill")
+async def drill_push(request: Request):
+    """An agent reports one drill of one copy. The dataset and the copy's name come from this server's
+    own rows for (agent, target), never from the body. A mismatch alerts once. (auth: agent)"""
+    body = await _json(request)
+    agent = (body.get("agent") or "").strip(); target = (body.get("target") or "").strip()
+    kind = body.get("kind"); res = body.get("result") if isinstance(body.get("result"), dict) else {}
+    _own(request, agent)
+    status = res.get("status")
+    if not agent or not target or kind not in ("zfs", "removable") or status not in DRILL_STATUSES:
+        return JSONResponse({"detail": "agent, target, kind (zfs|removable) and result.status required"},
+                            status_code=400)
+    now = int(time.time())
+    files, nbytes, detail = _clean_drill_result(res)
+    with db() as conn:
+        if kind == "zfs":
+            t = conn.execute("SELECT source, dest FROM targets WHERE agent=? AND name=? AND type='zfs-repl' "
+                             "AND enabled=1", (agent, target)).fetchone()
+            if not t or not t["source"] or not t["dest"]:
+                return JSONResponse({"detail": f"'{target}' is not a replication target of '{agent}'"}, status_code=404)
+            dataset, copy = t["source"], t["dest"]
+        else:
+            link_ds = (body.get("dataset") or "").strip()
+            L = conn.execute("SELECT 1 FROM removable_links WHERE agent=? AND removable=? AND dataset=? "
+                             "AND confirmed=1", (agent, target, link_ds)).fetchone()
+            if not L:
+                return JSONResponse({"detail": f"no confirmed link for '{link_ds}' on '{target}'"}, status_code=404)
+            row = _target_by_name(conn, link_ds, agent, "source")
+            dataset = (row["source"] if row and row["source"] else link_ds); copy = f"removable:{target}"
+            detail["link"] = link_ds
+        prev = conn.execute("SELECT id, status, detail_json FROM restore_drills WHERE agent=? AND dataset=? "
+                            "AND copy=? ORDER BY ts DESC, id DESC LIMIT 1", (agent, dataset, copy)).fetchone()
+        try:
+            pd = json.loads(prev["detail_json"] or "{}") if prev else {}
+        except (ValueError, TypeError):
+            pd = {}
+        same = bool(prev and status != "pass" and prev["status"] == status
+                    and pd.get("reason") == detail.get("reason")
+                    and [b.get("path") for b in pd.get("bad") or []] == [b["path"] for b in detail["bad"]])
+        if same:
+            conn.execute("UPDATE restore_drills SET seen_ts=? WHERE id=?", (now, prev["id"]))
+        else:
+            conn.execute("INSERT INTO restore_drills(agent,dataset,copy,kind,target,status,files,bytes,"
+                         "detail_json,ts,seen_ts) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                         (agent, dataset, copy, kind, target, status, files, nbytes, json.dumps(detail), now, now))
+        conn.commit()
+    # A drill run from the dashboard reports through its action (intent_result alerts on that); a
+    # scheduled one has nobody watching, so a copy that fails to read back alerts here, once.
+    if not same and not body.get("manual"):
+        if status == "mismatch":
+            dispatch_alert("CRIT", f"{target}: restore drill FAILED",
+                           f"[{agent}] {len(detail['bad'])} of {detail['checked']} files read back from {copy} "
+                           f"did not match {dataset}. A copy that cannot be read back is not a backup: "
+                           "check that drive or pool.", f"cairn-drill-{target}")
+        elif status == "pass" and prev and prev["status"] == "mismatch":
+            dispatch_alert("INFO", f"{target}: restore drill passes again",
+                           f"[{agent}] {files} files read back from {copy} and matched {dataset}",
+                           f"cairn-drill-{target}-ok", info_email=True, cooldown=0)
+    return {"ok": True, "recorded": not same}
+
+@app.get("/api/v1/backup/drills")
+def drills_list(request: Request, limit: int = 100):
+    """Restore drill history, newest first. A viewer gets counts, not the names of files that failed."""
+    viewer = _is_viewer(request)
+    with db() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM restore_drills ORDER BY ts DESC, id DESC LIMIT ?", (max(1, min(int(limit), 1000)),)).fetchall()]
+    for r in rows:
+        try:
+            d = json.loads(r.pop("detail_json") or "{}")
+        except (ValueError, TypeError):
+            d = {}
+        if viewer:
+            d["bad"] = [{} for _ in d.get("bad") or []]
+        r["detail"] = d
+    return {"drills": rows, "interval_d": DRILL_INTERVAL_D}
+
 @app.get("/api/v1/backup/agent/recovery-due")
 def recovery_due(agent: str):
     """Datasets this agent should (re)walk: enabled zfs-local targets whose deleted-files OR dir-tree
@@ -2961,6 +3207,13 @@ button.scrubbtn[disabled]{opacity:.6;cursor:progress}
 .card .mv{font-family:"Roboto Mono";font-weight:500;font-size:16px}
 .card .ml{font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:var(--mut)}
 .card .why{color:var(--mut);font-size:12px;margin-top:11px;line-height:1.4;overflow-wrap:anywhere}
+.card .drill{margin-top:11px;font-size:12px;line-height:1.4;overflow-wrap:anywhere}
+.card .drill .drl{display:flex;align-items:baseline;gap:7px;color:var(--ink);font-weight:600}
+.card .drill .drl i{flex:none;width:8px;height:8px;border-radius:50%;background:var(--unk)}
+.card .drill.ok .drl i{background:var(--ok)} .card .drill.warn .drl i{background:var(--warn)}
+.card .drill.crit .drl i{background:var(--crit)} .card .drill.crit .drl{color:var(--crit)}
+.card .drill small{display:block;margin:3px 0 0 15px;color:var(--mut);font-size:11px}
+.card .drillnote{margin:4px 0 0 15px;color:var(--mut);font-size:11px;line-height:1.4}
 .cact{display:flex;gap:6px;margin-top:13px;flex-wrap:wrap}
 .cact button{appearance:none;font:600 11.5px/1 "Red Hat Text";border:1px solid var(--line);
   background:var(--surf);color:var(--acc2);border-radius:7px;padding:7px 10px;cursor:pointer}
@@ -3515,6 +3768,15 @@ async function replicateNow(name, agent, dry){
   var b={target:name, action:'pull', agent:agent, requested_by:'ui', dryrun:!!dry||!!window.CAIRN_DRY};
   if(!(await confirmRun(b, 'pull "'+name+'" from home now'))) return;
   post(b);
+}
+async function drillNow(name, agent){
+  // Restore drill on demand: the agent reads a few random files back from this copy and compares them.
+  var b={target:name, action:'restore-drill', requested_by:'ui', dryrun:!!window.CAIRN_DRY};
+  if(agent) b.agent=agent;
+  var ok=await uiConfirm('Test restore','Read a few random files back from the copy of <b>'+esc(name)
+    +'</b> into scratch space and compare them with the source? It only reads the dataset and the copy.',
+    {okText:(b.dryrun?'Preview':'Test restore')});
+  if(ok) post(b);
 }
 async function updateAgent(name){
   if(!(await uiConfirm('Update agent','Update agent <b>'+esc(name)+'</b> to the latest version? It fetches new code and restarts, keeping every setting.',{okText:'Update'}))) return;
@@ -4202,6 +4464,12 @@ async function doRestore(btn){
 }
 </script>"""
 
+def _drill_btn(r, label="Test restore"):
+    """Queue a restore drill of this target's copy now (the monthly one runs by itself)."""
+    return (f'<button onclick="drillNow({_js(r["name"])},{_js(r.get("agent") or "")})" '
+            f'title="read a few random files back from the copy into scratch space and compare them with '
+            f'the source (read-only)">{_esc(label)}</button>')
+
 def _acts(r, can_act, viewer=False):
     """Card action buttons - only when an EXECUTE-capable agent owns the target (else the intent
     would hang pending). Recovery (Snapshots/Deleted/Versions) sits on a compact sub-row. A read-only
@@ -4236,7 +4504,7 @@ def _acts(r, can_act, viewer=False):
                            f'targets.yaml as a zfs-local with source_agent</span>')
         else:
             main = (f"<button class=pri onclick=\"act({nj},'sync',true)\">Replicate</button>" + snap +
-                    f"<button onclick=\"act({nj},'sync',false)\">no-snap</button>")
+                    f"<button onclick=\"act({nj},'sync',false)\">no-snap</button>" + _drill_btn(r))
     elif t == "zfs-local":
         main = ""
         if _d.get("source_agent"):
@@ -4275,6 +4543,8 @@ def _acts(r, can_act, viewer=False):
                  f"<button class=danger onclick=\"mirrorRemovable({nj})\" "
                  f"title=\"rsync --delete: make the drive an EXACT mirror, removing files not in the source\">Mirror</button>")
                 if caps.get("backupable") else "")
+        if _d.get("attached") and _d.get("mounted"):     # reading back works on a read-only mount too
+            main += _drill_btn(r)
     else:
         return ""
     return f'<div class="cact">{main}</div>{rec}'
@@ -4555,11 +4825,25 @@ def _pair_card(v, capable=frozenset(), viewer=False, cid=""):
     # per card.
     # On-demand pull: only when the off-site (L) agent can execute, and never for a read-only viewer.
     act_html = ""
-    if not viewer and L.get("agent") in capable:
-        act_html = ('<div class="cact"><button class=pri onclick="replicateNow('
-                    f"{_js(L['name'])},{_js(L['agent'])})\">Replicate now</button>"
-                    '<button onclick="replicateNow('
-                    f"{_js(L['name'])},{_js(L['agent'])},true)\">dry-run</button></div>")
+    if not viewer:
+        btns = ""
+        if L.get("agent") in capable:
+            btns += ('<button class=pri onclick="replicateNow('
+                     f"{_js(L['name'])},{_js(L['agent'])})\">Replicate now</button>"
+                     '<button onclick="replicateNow('
+                     f"{_js(L['name'])},{_js(L['agent'])},true)\">dry-run</button>")
+        # the drill reads a copy on the SENDING host: each local 2nd-copy leg gets its own button
+        for lg in legs:
+            if lg.get("agent") in capable:
+                btns += _drill_btn(lg, "Test restore" if len(legs) == 1 else f"Test restore ({lg.get('dest')})")
+        if btns:
+            act_html = f'<div class="cact">{btns}</div>'
+    # One restore line for the dataset. The off-site half is on another host, which this drill can't
+    # read from, so say so instead of letting a local pass read as proof of the off-site copy.
+    drill_html = _drill_html(R.get("drill"), viewer)
+    if drill_html:
+        drill_html += (f'<div class=drillnote>The off-site copy on {_esc(L.get("agent") or "?")} is not '
+                       'drilled: only copies this host can read are.</div>')
     idattr = f' id="{cid}"' if cid else ""
     return (f'<div class="card pair {sev}"{idattr} data-t="{name}" data-off="{_esc(L.get("agent") or "")}"><div class=ch>'
             f'<span class=cn>{PAIR_ICON}{name}{_tier_badge(R.get("tier"))}</span><span class=chr>'
@@ -4567,7 +4851,8 @@ def _pair_card(v, capable=frozenset(), viewer=False, cid=""):
             f'<span class=pbadge>{"replication set" if legs else "replication pair"}</span>'
             f'<span class=cs>{_esc(v["severity"])}</span></span></div>'
             f'{subtitle_html}'
-            f'<div class=phalves>{half(R, "source")}{half(L, "off-site copy")}{legs_html}</div>{act_html}</div>')
+            f'<div class=phalves>{half(R, "source")}{half(L, "off-site copy")}{legs_html}</div>'
+            f'{drill_html}{act_html}</div>')
 
 def _removable_links_html(r, viewer=False):
     """Dataset<->drive links on a removable card: confirmed links (dataset -> subpath + last backup)
@@ -4822,6 +5107,59 @@ def _aide_html(r, can_act, viewer):
         out += f'<div class=am>+{more} more (accept these to see the rest)</div>'
     return f'<div class=aidelist>{out}</div>'
 
+def _annotate_drills(conn, rows, viewer=False):
+    """Put each card's restore-drill view on its row: r["drill"] for a Tier-A (or ever-drilled)
+    replication target, r["drill_copies"] (one view per dataset) for a removable drive."""
+    summ = _drill_summary(conn)
+    now = int(time.time())
+    for r in rows:
+        ag = r.get("agent") or ""
+        if r["type"] == "zfs-repl" and r.get("source"):
+            s = summ.get((ag, r["source"]))
+            if s or r.get("tier") == "A":
+                r["drill"] = _drill_view([s], now, viewer)
+        elif r["type"] == "removable":
+            mine = f"removable:{r['name']}"
+            views = []
+            for (a, ds), s in sorted(summ.items()):
+                if a == ag and mine in s["copies"]:
+                    one = {"copies": {mine: s["copies"][mine]}, "proven": s["passes"].get(mine)}
+                    views.append(dict(_drill_view([one], now, viewer), dataset=ds))
+            if views:
+                r["drill_copies"] = views
+
+DRILL_CLS = {"proven": "ok", "stale": "warn", "failed": "crit", "never": "unk"}
+
+def _drill_html(v, viewer=False, label=None):
+    """The card's restore line: "Restore last proven 12 days ago", and what stands behind it."""
+    if not v:
+        return ""
+    line = v["line"][0].upper() + v["line"][1:]
+    if label:
+        line = f"{label}: {v['line']}"
+    sub = ""
+    if v["state"] == "failed":
+        f = v["failed"]
+        if f["paths"]:
+            sub = "<br>".join(f'{_esc(b.get("path"))}: {_esc(b.get("why"))}' for b in f["paths"][:5])
+            if len(f["paths"]) > 5:
+                sub += f'<br>and {len(f["paths"]) - 5} more'
+        if v["proven_ts"]:
+            sub += ("<br>" if sub else "") + f'last passed {_days_ago(v["days"])}'
+    elif v["proven_ts"]:
+        sub = f'{int(v["files"] or 0)} files ({_cap(v["bytes"])}) read back from {_esc(v["copy"])} and matched'
+        if v.get("snapshot"):
+            sub += f', snapshot {_esc(v["snapshot"])}'
+        if v["blocked"] and v["blocked"]["ts"] > v["proven_ts"]:
+            sub += f'<br>since then: {_esc(v["blocked"]["copy"])}: {_esc(v["blocked"]["reason"])}'
+    elif not v["blocked"]:
+        sub = "no copy has been read back yet; the agent drills it overnight (agent 0.55 or newer)"
+    tip = ("a few random files are restored from a copy into scratch space and compared with the "
+           "source, about once a month; it only reads the dataset and the copy")
+    return (f'<div class="drill {DRILL_CLS.get(v["state"], "unk")}" data-tip="{tip}">'
+            f'<span class=drl><i></i>{_esc(line)}</span>'
+            + (f'<small>{sub}</small>' if sub else "") + '</div>')
+
 def _card(r, can_act, viewer=False, cid=""):
     nm = r["name"]; n = _esc(nm); nj = _js(nm); sev = SEVCLS.get(r["severity"], "unk")
     src = r.get("source") or ""
@@ -4874,6 +5212,8 @@ def _card(r, can_act, viewer=False, cid=""):
         if nt: runbits.append(f"next {_when(nt)}")
         if runbits: js += f'<div class=jrun>{" · ".join(runbits)}</div>'
         sched_html = f'<div class=jsched>{js}</div>'
+    drill_html = _drill_html(r.get("drill"), viewer) + "".join(
+        _drill_html(v, viewer, label=v["dataset"]) for v in r.get("drill_copies") or [])
     hist_html = ""
     if r["type"] in ("zfs-repl", "zfs-local", "removable"):   # target types that receive action intents
         hist_html = (f'<div class=chistrow><button class=histbtn data-t="{n}" onclick="toggleHist(this,{nj})">'
@@ -4907,7 +5247,7 @@ def _card(r, can_act, viewer=False, cid=""):
     idattr = f' id="{cid}"' if cid else ""
     return (f'<div class="card {card_cls}"{idattr} data-t="{n}"><div class="ch"><span class="cn">{title}{_tier_badge(r.get("tier"))}</span>'
             f'<span class="chr"><span class="cbusy" data-tip="action running"></span>'
-            f'<span class="cs">{cs_text}</span></span></div>{src_html}{sched_html}{mr_html}{scrub_html}{why_html}'
+            f'<span class="cs">{cs_text}</span></span></div>{src_html}{sched_html}{mr_html}{scrub_html}{why_html}{drill_html}'
             f'{_aide_html(r, can_act, viewer)}{_pool_errors_html(r, viewer)}{ack_html}{_acts(r, can_act, viewer)}{_removable_links_html(r, viewer)}'
             f'{hist_html}{log_html}{hide_html}</div>')
 
@@ -4939,6 +5279,13 @@ def _hero_steel(rows, h, gpct, glabel):
         legs_data = [("≥3 copies",   mc >= 3, f"{mc} of 3"),
                      ("≥2 media",    mm >= 2, f"{mm} of 2"),
                      ("≥1 off-site", mo >= 1, "yes" if mo >= 1 else "on-site only")]
+        # Fourth line, beside the three legs but not one of them: has every Tier-A dataset had files
+        # read back from a copy lately? Says the oldest proof when all have one, else how many do.
+        rs = sc["restore"]
+        r_ok = rs["proven"] == rs["total"]
+        r_val = ("failed" if rs["failed"] else _days_ago(rs["oldest_days"]) if rs["oldest_days"] is not None
+                 else f"{rs['proven']} of {rs['total']}" if rs["proven"] else "never")
+        legs_data.append(("restore proven", r_ok, r_val))
         pills = "".join(
             f'<div class="leg {"met" if ok else "unmet"}"><span class=legmark>{"✓" if ok else "✗"}</span>'
             f'<span class=legname>{nm}</span><span class=legval>{vl}</span></div>'
@@ -5006,6 +5353,7 @@ def _live_model(conn, viewer):
     rows = latest_status(conn)
     capable = {x["name"] for x in conn.execute(
         "SELECT name FROM agents WHERE can_execute=1").fetchall()}
+    _annotate_drills(conn, rows, viewer)   # before pairing: a pair card shares these row dicts
     pair_views, paired_keys = pairing(conn, rows)
     rows = [r for r in rows if (r["agent"], r["name"]) not in paired_keys]  # halves render as one pair card
     multi_agent = len({r.get("agent") for r in rows}) > 1

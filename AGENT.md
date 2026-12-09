@@ -95,6 +95,10 @@ editing the unit: `systemctl --user daemon-reload && systemctl --user restart ca
 | `CAIRN_RECOVER_WALK_HOURS` | `1-6` | local hours the nightly recovery scan may run (`22-6` wraps) |
 | `CAIRN_RECOVER_WALK_MAX` | `1` | datasets scanned per cycle (`0` = no nightly scan) |
 | `CAIRN_RECOVER_WALK_TIMEOUT` | `900` | seconds per httm scan |
+| `CAIRN_DRILL` | `1` | `0` = no scheduled restore drill on this agent (the Test restore button still works) |
+| `CAIRN_DRILL_FILES` / `_MAX_FILE_MB` | `5` / `256` | files restored per copy; a bigger file is compared by its first part |
+| `CAIRN_DRILL_SCRATCH` | `~/.cache/cairn/drill`, else `/var/tmp/cairn-drill-<uid>` | where the drill restores to; must be outside every dataset, copy, drive and repo |
+| `CAIRN_DRILL_MAX` / `_TIMEOUT` | `2` / `900` | copies drilled per cycle; seconds allowed per copy |
 | `CAIRN_DIRTREE_CAP` | `20000` | folders kept in a dataset's browse tree |
 | `CAIRN_VERS_SCAN_CAP` / `_SHOW_CAP` / `_BUDGET` | `6000` / `1200` / `300` | files scanned, files shown, seconds per Versions scan |
 | `CAIRN_SNAP_CACHE_TTL` | `1800` | seconds a dataset's snapshot list is cached |
@@ -197,6 +201,7 @@ click will run.
 | `recover-search` / `recover-deleted` | Versions / Deleted | `httm ...` (see Recovery) | dataset targets |
 | `recover-versions` / `recover-dirtree` / `recover-walk` | Scan here / browse / Refresh | httm scans and folder-tree builds stored on the API | dataset targets |
 | `restore` | Restore | copy a snapshot version into `.cairn-restores/` (see Recovery) | dataset targets |
+| `restore-drill` | Test restore | restores a few random files from the copy into scratch space and compares them with the source; read-only (README, Restore drill) | `zfs-repl` with a local `dest`, `removable` |
 | `aide-accept` | Accept / Accept all | `sudo -n <check_cmd> --accept [path]` | `aide` |
 | `pool-accept` | Accept errors | stores the pool's current error counts as its baseline (agent state file, no privilege) | `zfs-local` on a pool root |
 
