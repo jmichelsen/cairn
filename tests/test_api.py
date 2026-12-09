@@ -901,3 +901,69 @@ def test_viewer_removable_card_shows_no_folder_names():
     ro = api._removable_links_html(row, viewer=True)
     assert not any(x in ro for x in ("SubFolderX", "KidsPhotosY", "TaxesZ", "PrivateW"))
     assert "PicsS6c" in ro and "50%" in ro       # what is linked and how well it matches still shows
+
+
+# ---- S11 (2026-12-08 review): acks are per agent, and a count that grows re-alerts -------------
+def _report_from(agent, statuses):
+    import asyncio
+    body = json.dumps({"agent": agent, "ts": 0, "statuses": statuses}).encode()
+    return asyncio.run(api.report(_req("/api/v1/backup/report", "POST", {}, body)))
+
+
+def _ack(target, agent=None):
+    import asyncio
+    body = {"target": target}
+    if agent:
+        body["agent"] = agent
+    return asyncio.run(api.ack_target(_req("/api/v1/backup/acks", "POST", {}, json.dumps(body).encode())))
+
+
+def _bad(name, why):
+    return {"name": name, "type": "pool", "severity": "WARN", "detail_json": json.dumps({"reasons": [why]})}
+
+
+def test_a_count_that_grows_by_an_order_of_magnitude_re_alerts(monkeypatch):
+    sent = []
+    monkeypatch.setattr(api, "dispatch_alert", lambda sev, title, *a, **k: sent.append(title))
+    _report_from("homeS11", [_bad("poolS11", "2 checksum errors")])
+    _ack("poolS11")
+    sent.clear()
+    _report_from("homeS11", [_bad("poolS11", "3 checksum errors")])
+    assert sent == []                                       # same magnitude: still quiet
+    _report_from("homeS11", [_bad("poolS11", "900 checksum errors")])
+    assert sent == ["poolS11: WARN"]                        # far worse: alerts again
+
+
+def test_ack_on_one_half_of_a_pair_leaves_the_other_half_alerting(monkeypatch):
+    sent = []
+    monkeypatch.setattr(api, "dispatch_alert", lambda sev, title, *a, **k: sent.append(title))
+    _report_from("homeS11b", [_bad("pairS11", "lag 30h")])
+    _report_from("vaultS11b", [_bad("pairS11", "lag 30h")])
+    from fastapi import HTTPException
+    try:
+        _ack("pairS11")
+        raise AssertionError("acked an ambiguous name")
+    except HTTPException as e:
+        assert e.status_code == 400
+    _ack("pairS11", agent="homeS11b")
+    sent.clear()
+    _report_from("homeS11b", [_bad("pairS11", "lag 31h")])
+    assert sent == []
+    _report_from("vaultS11b", [_bad("pairS11", "lag 31h")])
+    assert sent == ["pairS11: WARN"]
+    with api.db() as conn:
+        acked = {(r["agent"], r["name"]): r["acked"] for r in api.latest_status(conn) if r["name"] == "pairS11"}
+    assert acked == {("homeS11b", "pairS11"): True, ("vaultS11b", "pairS11"): False}
+    assert api.unack_target("pairS11", agent="homeS11b")["removed"] == 1
+
+
+def test_an_ack_stored_before_the_upgrade_still_holds(monkeypatch):
+    sent = []
+    monkeypatch.setattr(api, "dispatch_alert", lambda sev, title, *a, **k: sent.append(title))
+    _report_from("homeS11c", [_bad("oldackS11", "lag 25h")])
+    with api.db() as conn:   # the pre-0.54 form: bare name, one '#' per number
+        conn.execute("INSERT INTO acks(target,sig,ts) VALUES('oldackS11','WARN|lag #h',?)", (int(time.time()),))
+        conn.commit()
+    sent.clear()
+    _report_from("homeS11c", [_bad("oldackS11", "lag 26h")])
+    assert sent == []

@@ -711,9 +711,30 @@ def _reason(r):
     return ", ".join(d.get("reasons", [])) or (r.get("last_error") or "")
 
 def _sig(sev, reason):
-    """Ack fingerprint: severity + reason with digits masked, so tick-by-tick number changes
-    (25h -> 26h) still match but a different condition or a worse severity does not."""
+    """Ack fingerprint: severity + reason with each number reduced to its digit count, so tick-by-tick
+    changes (25h -> 26h) still match but a different condition, a worse severity or a count that grows
+    by an order of magnitude ("2 checksum errors" -> "900 checksum errors") does not."""
+    return f"{sev}|" + re.sub(r"\d+", lambda m: "#" * len(m.group()), reason or "")
+
+def _sig_legacy(sev, reason):
+    """The fingerprint acks were stored with before 0.54 (every number one '#'). Still honoured so an
+    existing ack does not re-alert on upgrade; it lapses within ACK_TTL like any other."""
     return f"{sev}|" + re.sub(r"\d+", "#", reason or "")
+
+def _ack_key(agent, name):
+    """acks.target for one agent's target. Targets are per (agent, name), so a pair's two halves are
+    acknowledged separately. Older acks were stored under the bare name and still match (_ack_for)."""
+    return f"{agent}\x1f{name}" if agent else name
+
+def _ack_for(acks, agent, name, sev, reason, now):
+    """True when an unlapsed ack covers this target's current condition."""
+    a = acks.get(_ack_key(agent, name))
+    sigs = {_sig(sev, reason)}
+    if a is None:
+        a = acks.get(name)                      # legacy bare-name ack
+    if a is not None and "\x1f" not in (a["target"] or ""):
+        sigs.add(_sig_legacy(sev, reason))      # stored before the fingerprint kept magnitudes
+    return bool(a and (now - a["ts"]) < ACK_TTL and a["sig"] in sigs)
 
 def latest_status(conn):
     """Latest status row per target, joined to target meta, annotated with an `acked` flag."""
@@ -730,8 +751,7 @@ def latest_status(conn):
     now = int(time.time())
     acks = {a["target"]: a for a in conn.execute("SELECT target,sig,ts FROM acks").fetchall()}
     for r in rows:
-        a = acks.get(r["name"])
-        r["acked"] = bool(a and (now - a["ts"]) < ACK_TTL and _sig(r["severity"], _reason(r)) == a["sig"])
+        r["acked"] = _ack_for(acks, r.get("agent"), r["name"], r["severity"], _reason(r), now)
     return rows
 
 
@@ -909,23 +929,34 @@ async def ack_target(request: Request):
     """Acknowledge a target's current WARN/CRIT - silence it until the condition changes or ACK_TTL
     lapses. Records a fingerprint of the current severity+reason so a *different* problem re-alerts."""
     body = await _json(request)
-    target = body.get("target")
+    target = body.get("target"); agent = body.get("agent")
     with db() as conn:
-        r = {x["name"]: x for x in latest_status(conn)}.get(target)
-        if not r:
+        # `agent` picks one half of a same-named pair; without it, a name only one agent reports
+        rows = [x for x in latest_status(conn) if x["name"] == target and (not agent or x.get("agent") == agent)]
+        if not rows:
             raise HTTPException(404, f"unknown target '{target}'")
+        if len(rows) > 1:
+            raise HTTPException(400, f"'{target}' is reported by several agents; say which (agent)")
+        r = rows[0]
         if r["severity"] not in ("WARN", "CRIT"):
             raise HTTPException(400, f"nothing to acknowledge - {target} is {r['severity']}")
         conn.execute("INSERT INTO acks(target,sig,ts,note) VALUES(?,?,?,?) "
                      "ON CONFLICT(target) DO UPDATE SET sig=excluded.sig,ts=excluded.ts,note=excluded.note",
-                     (target, _sig(r["severity"], _reason(r)), int(time.time()), body.get("note")))
+                     (_ack_key(r.get("agent"), target), _sig(r["severity"], _reason(r)), int(time.time()),
+                      body.get("note")))
         conn.commit()
-    return {"ok": True, "target": target, "acked": True}
+    return {"ok": True, "target": target, "agent": r.get("agent"), "acked": True}
 
 @app.delete("/api/v1/backup/acks/{target}")
-def unack_target(target: str):
+def unack_target(target: str, agent: str = None):
+    """Clear an ack: this agent's (when given) and any older bare-name one for the target."""
     with db() as conn:
         n = conn.execute("DELETE FROM acks WHERE target=?", (target,)).rowcount
+        if agent:
+            n += conn.execute("DELETE FROM acks WHERE target=?", (_ack_key(agent, target),)).rowcount
+        else:
+            n += conn.execute("DELETE FROM acks WHERE instr(target, char(31)) > 0 "
+                              "AND substr(target, instr(target, char(31)) + 1) = ?", (target,)).rowcount
         conn.commit()
     return {"ok": True, "target": target, "removed": n}
 
@@ -1714,8 +1745,7 @@ async def report(request: Request):
                 _record_smart_day(conn, now, d)
             if sev in ("WARN", "CRIT"):
                 why = ", ".join(d.get("reasons", [])) or (s.get("last_error") or "")
-                a = acks.get(name)
-                if a and (now - a["ts"]) < ACK_TTL and _sig(sev, why) == a["sig"]:
+                if _ack_for(acks, agent, name, sev, why, now):
                     continue   # acknowledged: same condition stays quiet until it changes or the ack lapses
                 hint = d.get("notify_hint") or {}
                 kw = {}
@@ -3484,14 +3514,14 @@ async function updateAgent(name){
   catch(e){ toast('Failed to queue update: '+e,'err'); return; }
   toast('Update queued for "'+name+'" - runs on its next check-in');
 }
-async function ackTarget(t){
+async function ackTarget(t, agent){
   if(!(await uiConfirm('Acknowledge','Acknowledge <b>'+esc(t)+'</b>? Silences this warning until the condition changes or 14 days pass.',{okText:'Acknowledge'}))) return;
   try{ await fetch('/api/v1/backup/acks',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({target:t})}); }catch(e){ toast('Ack failed: '+e,'err'); return; }
+        body:JSON.stringify({target:t, agent:agent||null})}); }catch(e){ toast('Ack failed: '+e,'err'); return; }
   ackRefresh();   // in-place: re-render the card (now ACK'D) + the header rollup, no full reload
 }
-async function unackTarget(t){
-  try{ await fetch('/api/v1/backup/acks/'+encodeURIComponent(t),{method:'DELETE'}); }
+async function unackTarget(t, agent){
+  try{ await fetch('/api/v1/backup/acks/'+encodeURIComponent(t)+(agent?'?agent='+encodeURIComponent(agent):''),{method:'DELETE'}); }
   catch(e){ toast('Clear failed: '+e,'err'); return; }
   ackRefresh();
 }
@@ -4438,11 +4468,12 @@ def _smart_card(r, cid=""):
            else f'<div class=hempty>{optin_note}</div>')
     why = _esc(", ".join(d.get("reasons", [])) or (r.get("last_error") or ""))
     why_html = f'<div class="why">{why}</div>' if why else ""
+    _ackagj = _js(r.get("agent") or "")   # which agent's half of a same-named pair
     if acked:
-        ack_html = (f'<button class="ackbtn on" onclick="unackTarget({nj})" '
+        ack_html = (f'<button class="ackbtn on" onclick="unackTarget({nj},{_ackagj})" '
                     f'data-tip="acknowledged - click to clear">✓ acknowledged</button>')
     elif r["severity"] in ("WARN", "CRIT"):
-        ack_html = f'<button class=ackbtn onclick="ackTarget({nj})">Acknowledge</button>'
+        ack_html = f'<button class=ackbtn onclick="ackTarget({nj},{_ackagj})">Acknowledge</button>'
     else:
         ack_html = ""
     probed = f'<span class=smprobe data-tip="SMART is cached and refreshed periodically, not on every poll">read {_ago(d.get("probed_ts"))}</span>' if d.get("probed_ts") else ""
@@ -4849,13 +4880,14 @@ def _card(r, can_act, viewer=False, cid=""):
                     f'<div class="smdet" hidden><pre class=jlogpre>{_esc(chr(10).join(jr))}</pre></div></div>')
     acked = r.get("acked")
     card_cls, cs_text = ("ack", "ACK’D") if acked else (sev, r["severity"])
+    _ackagj = _js(r.get("agent") or "")   # which agent's half of a same-named pair
     if viewer:      # read-only: show the ACK'D state as a static badge, but no acknowledge control
         ack_html = ('<span class="ackbtn on" data-tip="acknowledged">✓ acknowledged</span>' if acked else "")
     elif acked:
-        ack_html = (f'<button class="ackbtn on" onclick="unackTarget({nj})" '
+        ack_html = (f'<button class="ackbtn on" onclick="unackTarget({nj},{_ackagj})" '
                     f'data-tip="acknowledged - click to clear">✓ acknowledged</button>')
     elif r["severity"] in ("WARN", "CRIT") and r["type"] != "aide":
-        ack_html = f'<button class=ackbtn onclick="ackTarget({nj})">Acknowledge</button>'
+        ack_html = f'<button class=ackbtn onclick="ackTarget({nj},{_ackagj})">Acknowledge</button>'
     else:
         ack_html = ""
     title = _esc(d["label"]) if d.get("label") else n     # schedule cards carry a friendly label
