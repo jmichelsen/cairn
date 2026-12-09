@@ -518,14 +518,14 @@ def test_vault_replica_card_offers_pull_not_snapshot():
     d = json.loads(r["detail_json"]); d["source_agent"] = "home"; r["detail_json"] = json.dumps(d)
     r["agent"] = "offsite-vault"
     h = api._acts(r, True, False)
-    assert "replicateNow('t','offsite-vault')" in h and ">Snapshot<" not in h
+    assert 'replicateNow(&quot;t&quot;,&quot;offsite-vault&quot;)' in h and ">Snapshot<" not in h
 
 
 def test_outdated_agent_update_is_a_button_for_admin_and_plain_text_for_viewer():
     a = {"name": "vault", "severity": "OK", "can_execute": True, "last_report_ts": int(time.time()),
          "report_interval": 120, "version": "0.0.1", "outdated": True}
     admin, viewer = api._agent_card(a, viewer=False), api._agent_card(a, viewer=True)
-    assert "updateAgent('vault')" in admin and "<button class=verbtn" in admin
+    assert 'updateAgent(&quot;vault&quot;)' in admin and "<button class=verbtn" in admin
     assert "<button" not in viewer.split("data-ver>")[1].split("</span></div>")[0]
     assert "admin only" in viewer and "read-only" in viewer
 
@@ -540,7 +540,7 @@ def test_share_links_put_the_token_in_the_fragment():
 # ---- accepted pool-error baseline -----------------------------------------------------------------
 def test_accept_errors_button_only_when_acceptable():
     h = api._acts(_row("mcz", caps={"scrub": True, "accept_errors": True}), True, False)
-    assert ">Accept errors<" in h and "poolAccept('t')" in h
+    assert ">Accept errors<" in h and 'poolAccept(&quot;t&quot;)' in h
     assert ">Accept errors<" not in api._acts(_row("mcz", caps={"scrub": True}), True, False)
     assert "pool-accept" in api.ALLOWED_ACTIONS
 

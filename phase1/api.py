@@ -9,6 +9,7 @@ Run:  uvicorn api:app --host 127.0.0.1 --port 8929
 Env:  CAIRN_DB, CAIRN_API_TOKEN (vault/agent bearer token; hash-at-rest is a deploy hardening)
 """
 import gzip, hashlib, hmac, json, os, re, sqlite3, time
+import html as _html
 from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -2498,7 +2499,16 @@ def _group(r):
     return GROUPS.get(r["type"], (9, r["type"] or "other"))
 
 def _esc(s):
-    return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")) if s else ""
+    """Text for HTML, inside a tag or inside a quoted attribute: & < > " ' all escaped. NOT enough
+    for a value inside an inline handler's JS (the browser un-escapes the attribute before it runs
+    the script): use _js there."""
+    return _html.escape(str(s), quote=True) if s else ""
+
+def _js(s):
+    """A complete JS string literal for an inline handler, e.g. onclick="act({_js(name)},'sync')".
+    JSON makes it a JS string (quotes, backslashes, newlines and non-ASCII escaped), then _esc makes
+    that safe inside the attribute. Data never becomes code, whatever the name contains."""
+    return _html.escape(json.dumps("" if s is None else str(s)), quote=True)
 
 # The metric legend the dashboard footer renders - plain-language key for every column/badge.
 LEGEND = [
@@ -3389,7 +3399,8 @@ function filterHidden(slug){   // the Hidden pane lives below Activity but follo
   var t=document.querySelector('[data-agtab].active');   // no stored choice: use the server-active tab
   if(t) filterHidden(t.getAttribute('data-agtab'));
 })();
-function esc(s){return (s==null?'':String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function esc(s){return (s==null?'':String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+function jsq(s){return esc(JSON.stringify(s==null?'':String(s)));}   // a JS string literal for an inline handler; esc() alone cannot make one
 function relTime(ts){ if(!ts) return ''; var s=Math.max(0, Date.now()/1000 - ts);
   if(s<90) return Math.round(s)+'s ago'; if(s<5400) return Math.round(s/60)+'m ago';
   if(s<172800) return Math.round(s/3600)+'h ago'; return Math.round(s/86400)+'d ago';}
@@ -3697,9 +3708,9 @@ function renderReconcile(ov){
       +'replication view: <b>'+esc(o.replication.agent)+'</b> / '+esc(o.replication.name)
       +' &nbsp;&harr;&nbsp; monitored by: <b>'+esc(o.monitor.agent)+'</b> / '+esc(o.monitor.name)
       +'</small></div><div class=reconacts>'
-      +'<button onclick="reconAct(this,\\'retire\\','+o.replication.id+')">Retire '+esc(o.replication.agent)+' view</button>'
-      +'<button onclick="reconAct(this,\\'retire\\','+o.monitor.id+')">Retire '+esc(o.monitor.agent)+' view</button>'
-      +'<button onclick="reconAct(this,\\'dismiss\\',0,\\''+esc(o.pair)+'\\')">Keep both</button>'
+      +'<button onclick="reconAct(this,\\'retire\\','+(+o.replication.id)+')">Retire '+esc(o.replication.agent)+' view</button>'
+      +'<button onclick="reconAct(this,\\'retire\\','+(+o.monitor.id)+')">Retire '+esc(o.monitor.agent)+' view</button>'
+      +'<button onclick="reconAct(this,\\'dismiss\\',0,'+jsq(o.pair)+')">Keep both</button>'
       +'</div></div>';
   }).join('');
 }
@@ -3960,7 +3971,7 @@ def _acts(r, can_act, viewer=False):
     """Card action buttons - only when an EXECUTE-capable agent owns the target (else the intent
     would hang pending). Recovery (Snapshots/Deleted/Versions) sits on a compact sub-row. A read-only
     viewer gets no controls at all (not even the report-only note)."""
-    n = r["name"]; t = r["type"]
+    nj = _js(r["name"]); t = r["type"]
     if viewer:
         return ""
     if not can_act:
@@ -3973,13 +3984,13 @@ def _acts(r, can_act, viewer=False):
         # Snapshots (list restore points) works on any dataset-backed target; Deleted/Versions browse the
         # live mount, so hide them when the dataset has no usable mountpoint (e.g. an unmounted pool).
         rec = ('<div class="crec">'
-               f"<button onclick=\"openRecover('{n}','points')\" title=\"list this dataset's snapshots\">Snapshots</button>")
+               f"<button onclick=\"openRecover({nj},'points')\" title=\"list this dataset's snapshots\">Snapshots</button>")
         if caps.get("recoverable", True):
-            rec += (f"<button onclick=\"openRecover('{n}','deleted')\" title=\"files deleted from live but still in snapshots\">Deleted</button>"
-                    f"<button onclick=\"openRecover('{n}','versions')\" title=\"browse folders and restore an older version of a file\">Versions</button>")
+            rec += (f"<button onclick=\"openRecover({nj},'deleted')\" title=\"files deleted from live but still in snapshots\">Deleted</button>"
+                    f"<button onclick=\"openRecover({nj},'versions')\" title=\"browse folders and restore an older version of a file\">Versions</button>")
         rec += "</div>"
     if t == "zfs-repl":
-        snap = (f"<button onclick=\"act('{n}','snapshot',true)\">Snapshot</button>"
+        snap = (f"<button onclick=\"act({nj},'snapshot',true)\">Snapshot</button>"
                 if caps.get("snapshot", True) else "")
         if _d.get("paired"):
             # the other agent pulls this one; home's syncoid has no local dest. Replicate lives on the
@@ -3989,20 +4000,20 @@ def _acts(r, can_act, viewer=False):
                            f'{_esc(r.get("dest") or "the copy")} yet: add it to {_esc(_d["paired"])}\'s '
                            f'targets.yaml as a zfs-local with source_agent</span>')
         else:
-            main = (f"<button class=pri onclick=\"act('{n}','sync',true)\">Replicate</button>" + snap +
-                    f"<button onclick=\"act('{n}','sync',false)\">no-snap</button>")
+            main = (f"<button class=pri onclick=\"act({nj},'sync',true)\">Replicate</button>" + snap +
+                    f"<button onclick=\"act({nj},'sync',false)\">no-snap</button>")
     elif t == "zfs-local":
         main = ""
         if _d.get("source_agent"):
             # a replica this agent pulls (normally shown inside its pair card; on its own until the home
             # half reports). On-demand pull here, and no Snapshot: a local snapshot on a replica breaks
             # the next incremental pull.
-            main += (f"<button class=pri onclick=\"replicateNow('{n}','{_esc(r.get('agent') or '')}')\">"
+            main += (f"<button class=pri onclick=\"replicateNow({nj},{_js(r.get('agent'))})\">"
                      "Replicate now</button>")
         # snapshot needs zfs delegation; hide the button on datasets this agent can't snapshot (e.g.
         # an OS root pool with no `zfs allow`), so it never queues an intent that only fails.
         elif r.get("source") and caps.get("snapshot", True):
-            main += f"<button class=pri onclick=\"act('{n}','snapshot',true)\">Snapshot</button>"
+            main += f"<button class=pri onclick=\"act({nj},'snapshot',true)\">Snapshot</button>"
         # Scrub is a whole-POOL operation (only on a pool root) AND needs the provisioned sudo wrapper.
         if r.get("source") and "/" not in r["source"] and caps.get("scrub", True):
             sc = _d.get("scrub") or {}
@@ -4011,22 +4022,22 @@ def _acts(r, can_act, viewer=False):
                 lbl = f"Scrubbing… {pct:.0f}%" if isinstance(pct, (int, float)) else "Scrubbing…"
                 main += f'<button class=scrubbtn data-scrub disabled>{lbl}</button>'
             else:
-                main += f'<button class=scrubbtn data-scrub onclick="act(\'{n}\',\'scrub\',true)">Scrub</button>'
+                main += f'<button class=scrubbtn data-scrub onclick="act({nj},\'scrub\',true)">Scrub</button>'
         if caps.get("accept_errors"):
-            main += (f"<button onclick=\"poolAccept('{n}')\" title=\"accept the current error counts as "
+            main += (f"<button onclick=\"poolAccept({nj})\" title=\"accept the current error counts as "
                      f"known; only counts above them alert\">Accept errors</button>")
     elif t == "aide":
         tot = _d.get("aide_total") or 0
-        main = (f"<button class=pri onclick=\"aideAccept('{n}')\" "
+        main = (f"<button class=pri onclick=\"aideAccept({nj})\" "
                 f"title=\"mark every pending change as reviewed and expected\">Accept all ({tot})</button>"
                 if tot else "")
     elif t == "removable":
         # Back up now only when the drive is present AND writable (caps.backupable); a detached or
         # read-only drive shows no button - the card's reasons say why ("detached" / "read-only").
         # Mirror is the destructive variant (rsync --delete) - separate, danger-styled, extra confirm.
-        main = ((f"<button class=pri onclick=\"act('{n}','backup-now')\" "
+        main = ((f"<button class=pri onclick=\"act({nj},'backup-now')\" "
                  f"title=\"incremental rsync to the attached 2nd-leg drive (additive - never deletes)\">Back up now</button>"
-                 f"<button class=danger onclick=\"mirrorRemovable('{n}')\" "
+                 f"<button class=danger onclick=\"mirrorRemovable({nj})\" "
                  f"title=\"rsync --delete: make the drive an EXACT mirror, removing files not in the source\">Mirror</button>")
                 if caps.get("backupable") else "")
     else:
@@ -4077,7 +4088,7 @@ def _agent_card(a, viewer=False, tab=None, active=False):
     """Liveness card for one reporting agent - the dead-man's-switch surface (e.g. the vault). When
     `tab` (a slug) is given the card doubles as a TAB: clicking it switches to that agent's pane."""
     sev = SEVCLS.get(a["severity"], "unk")
-    n = _esc(a["name"])
+    n = _esc(a["name"]); nj = _js(a["name"])
     cs = {"OK": "ONLINE", "WARN": "STALE", "CRIT": "MISSING"}.get(a["severity"], a["severity"])
     role = "execute-capable" if a.get("can_execute") else "report-only"
     last = (_ago(a["last_report_ts"]) if a.get("last_report_ts") else "never")
@@ -4088,7 +4099,7 @@ def _agent_card(a, viewer=False, tab=None, active=False):
         # stopPropagation so pressing Update on a tab doesn't also switch tabs.
         upd = (f'<span class=verold data-tip="this account is read-only: sign in as an admin to update agents">'
                f'{_esc(CAIRN_VERSION)} available (admin only)</span>' if viewer else
-               f'<button class=verbtn onclick="event.stopPropagation();updateAgent(\'{n}\')" '
+               f'<button class=verbtn onclick="event.stopPropagation();updateAgent({nj})" '
                f'data-tip="fetch the latest code on this agent and restart it, keeping every setting">'
                f'update to {_esc(CAIRN_VERSION)}</button>')
         ver_html = (f'<div class=jrow><span class=jk>version</span>'
@@ -4098,7 +4109,7 @@ def _agent_card(a, viewer=False, tab=None, active=False):
     else:
         ver_html = ""
     cls = f"card {sev}" + (f" agenttab{' active' if active else ''}" if tab else "")
-    tabattrs = f' onclick="showAgent(\'{tab}\')" data-agtab="{tab}" role=tab' if tab else ""
+    tabattrs = f' onclick="showAgent({_js(tab)})" data-agtab="{tab}" role=tab' if tab else ""
     return (f'<div class="{cls}" data-a="{n}"{tabattrs}><div class="ch"><span class="cn">{n}</span>'
             f'<span class="chr"><span class="cs">{cs}</span></span></div>'
             f'<div class="src">{_esc(role)}</div>'
@@ -4179,7 +4190,7 @@ def _smart_card(r, cid=""):
     """A per-drive pill: identity + the stats that matter at a glance, expandable to the full
     SMART attribute table (Scrutiny-style). Data is served from the collector's TTL cache."""
     d = json.loads(r.get("detail_json") or "{}")
-    nm = r["name"]; n = _esc(nm)
+    nm = r["name"]; n = _esc(nm); nj = _js(nm)
     sev = SEVCLS.get(r["severity"], "unk")
     acked = r.get("acked")
     card_cls, cs_text = ("ack", "ACK’D") if acked else (sev, r["severity"])
@@ -4231,10 +4242,10 @@ def _smart_card(r, cid=""):
     why = _esc(", ".join(d.get("reasons", [])) or (r.get("last_error") or ""))
     why_html = f'<div class="why">{why}</div>' if why else ""
     if acked:
-        ack_html = (f'<button class="ackbtn on" onclick="unackTarget(\'{nm}\')" '
+        ack_html = (f'<button class="ackbtn on" onclick="unackTarget({nj})" '
                     f'data-tip="acknowledged - click to clear">✓ acknowledged</button>')
     elif r["severity"] in ("WARN", "CRIT"):
-        ack_html = f'<button class=ackbtn onclick="ackTarget(\'{nm}\')">Acknowledge</button>'
+        ack_html = f'<button class=ackbtn onclick="ackTarget({nj})">Acknowledge</button>'
     else:
         ack_html = ""
     probed = f'<span class=smprobe data-tip="SMART is cached and refreshed periodically, not on every poll">read {_ago(d.get("probed_ts"))}</span>' if d.get("probed_ts") else ""
@@ -4310,9 +4321,9 @@ def _pair_card(v, capable=frozenset(), viewer=False, cid=""):
     act_html = ""
     if not viewer and L.get("agent") in capable:
         act_html = ('<div class="cact"><button class=pri onclick="replicateNow('
-                    f"'{_esc(L['name'])}','{_esc(L['agent'])}')\">Replicate now</button>"
+                    f"{_js(L['name'])},{_js(L['agent'])})\">Replicate now</button>"
                     '<button onclick="replicateNow('
-                    f"'{_esc(L['name'])}','{_esc(L['agent'])}',true)\">dry-run</button></div>")
+                    f"{_js(L['name'])},{_js(L['agent'])},true)\">dry-run</button></div>")
     idattr = f' id="{cid}"' if cid else ""
     return (f'<div class="card pair {sev}"{idattr} data-t="{name}" data-off="{_esc(L.get("agent") or "")}"><div class=ch>'
             f'<span class=cn>{PAIR_ICON}{name}{_tier_badge(R.get("tier"))}</span><span class=chr>'
@@ -4328,7 +4339,7 @@ def _removable_links_html(r, viewer=False):
     Read-only for viewers."""
     if r.get("type") != "removable":
         return ""
-    name = _esc(r["name"])
+    name = _esc(r["name"]); namej = _js(r["name"])
     det = json.loads(r.get("detail_json") or "{}")
     free = det.get("free_bytes"); total = det.get("total_bytes")
     used = (total - free) if (free is not None and total is not None) else 0
@@ -4345,7 +4356,7 @@ def _removable_links_html(r, viewer=False):
     out = []
     for L in links:
         full = _esc(srcmap.get(L["dataset"]) or L["dataset"]); sub = _esc(L["dest_subpath"]); lid = int(L["id"])
-        ds_js = _esc(L["dataset"]); confirmed = bool(L["confirmed"])
+        ds_js = _esc(L["dataset"]); dsj = _js(L["dataset"]); confirmed = bool(L["confirmed"])
         try:
             meta = json.loads(L.get("meta_json") or "{}")
         except (ValueError, TypeError):
@@ -4447,7 +4458,7 @@ def _removable_links_html(r, viewer=False):
             status = _esc(_ago(vts) if vts else "not backed up yet")
         else:
             status = f"structure {L['score']:.0%}" if L.get("score") is not None else "detected"
-        diffbtn = f'<button onclick="toggleDiff(this,\'{name}\',\'{ds_js}\')" data-tip="folder-level diff (runs a check if none yet)">Diff</button>'
+        diffbtn = f'<button onclick="toggleDiff(this,{namej},{dsj})" data-tip="folder-level diff (runs a check if none yet)">Diff</button>'
         mbtn = (f'<button class="rl-mir{" on" if mirror_on else ""}" onclick="toggleMirror(this,{lid},{1 if mirror_on else 0})" '
                 f'data-tip="mirror this dataset on Back up now (rsync --delete: removes drive files not in the source). '
                 f'Off = additive.">Mirror{" ✓" if mirror_on else ""}</button>')
@@ -4457,14 +4468,14 @@ def _removable_links_html(r, viewer=False):
             # nothing on the drive yet: Diff/Verify have nothing to compare, so gate them; keep Check (size/fit)
             gated = ('<button class=rl-gate data-tip="available after the first sync">Diff</button>'
                      '<button class=rl-gate data-tip="available after the first sync">Verify content</button>')
-            btns = (f'<button onclick="verifyLink(\'{name}\',\'{ds_js}\',\'census\')" data-tip="calculate size + fit">Check size &amp; fit</button>'
+            btns = (f'<button onclick="verifyLink({namej},{dsj},\'census\')" data-tip="calculate size + fit">Check size &amp; fit</button>'
                     f'{gated}{mbtn}<button onclick="unlink({lid})" data-tip="remove this link">Unlink</button>')
         elif confirmed:
-            reloc = ('<button onclick="relocateLink(\'{n}\',\'{d}\')" data-tip="move this tree under cairn/ (instant, on-drive)">Move under cairn/</button>'.format(n=name, d=ds_js)
+            reloc = ('<button onclick="relocateLink({n},{d})" data-tip="move this tree under cairn/ (instant, on-drive)">Move under cairn/</button>'.format(n=namej, d=dsj)
                      if not L["dest_subpath"].startswith("cairn/") else "")
-            btns = (f'<button onclick="verifyLink(\'{name}\',\'{ds_js}\',\'census\')" data-tip="re-check size+mtime match + fit">Check</button>'
+            btns = (f'<button onclick="verifyLink({namej},{dsj},\'census\')" data-tip="re-check size+mtime match + fit">Check</button>'
                     f'<button data-tagged="{tagged if tagged is not None else ""}" data-used="{used}" '
-                    f'onclick="verifyContent(this,\'{name}\',\'{ds_js}\')" '
+                    f'onclick="verifyContent(this,{namej},{dsj})" '
                     f'data-tip="content-verify: cached b3sig xattrs if the drive is tagged, else a full BLAKE3 hash (slow)">Verify content</button>'
                     f'{diffbtn}{mbtn}{reloc}<button onclick="unlink({lid})" data-tip="remove this link">Unlink</button>')
         else:
@@ -4484,7 +4495,7 @@ def _removable_links_html(r, viewer=False):
         # so hide Detect. It returns once every dataset is unlinked. (Manual Add covers undetected ones.)
         has_confirmed = any(L["confirmed"] for L in links)
         detect = "" if has_confirmed else (
-            f'<div class=rl-ctl><button onclick="scanRemovable(\'{name}\')">Detect matching datasets</button>'
+            f'<div class=rl-ctl><button onclick="scanRemovable({namej})">Detect matching datasets</button>'
             f'<span class=rl-hint>scan <b>this drive</b> and match its folders to your datasets</span></div>')
         picker = ""
         if avail:
@@ -4493,7 +4504,7 @@ def _removable_links_html(r, viewer=False):
             picker = (f'<div class=rl-pick><span class=rl-addl>{lead} '
                       f'(auto-filed under <code>cairn/{_esc(host)}/</code>):</span>'
                       f'<select class=rl-sel>{opts}</select>'
-                      f'<button onclick="addLink(this,\'{name}\')">Add</button></div>')
+                      f'<button onclick="addLink(this,{namej})">Add</button></div>')
         controls = detect + picker
     return (f'<div class=rlinks><div class=rl-hd>Datasets on this drive{fit_note}</div>'
             f'{body}{controls}</div>')
@@ -4549,11 +4560,11 @@ def _aide_html(r, can_act, viewer):
     rows = sorted(d.get("aide_pending") or [], key=lambda x: x.get("first", ""), reverse=True)
     if not rows:
         return ""
-    n = _esc(r["name"]); out = ""
+    n = _esc(r["name"]); nj = _js(r["name"]); out = ""
     for x in rows:
         p = x.get("path") or ""
         btn = "" if (viewer or not can_act) else (
-            f'<button class=ackbtn data-p="{_esc(p)}" onclick="aideAccept(\'{n}\',this.dataset.p)" '
+            f'<button class=ackbtn data-p="{_esc(p)}" onclick="aideAccept({nj},this.dataset.p)" '
             f'data-tip="mark this change as reviewed and expected">Accept</button>')
         out += (f'<div class=aiderow><span class=ap>{_esc(p)}</span>{btn}'
                 f'<span class=am>{_esc(x.get("kind"))} · first seen {_esc(x.get("first"))}</span></div>')
@@ -4563,7 +4574,7 @@ def _aide_html(r, can_act, viewer):
     return f'<div class=aidelist>{out}</div>'
 
 def _card(r, can_act, viewer=False, cid=""):
-    nm = r["name"]; n = _esc(nm); sev = SEVCLS.get(r["severity"], "unk")
+    nm = r["name"]; n = _esc(nm); nj = _js(nm); sev = SEVCLS.get(r["severity"], "unk")
     src = r.get("source") or ""
     path = f'{_esc(src)} &rarr; {_esc(r["dest"])}' if r.get("dest") else _esc(src)
     metas = []   # tier now lives as a header badge (see the return), not in the subtitle
@@ -4616,7 +4627,7 @@ def _card(r, can_act, viewer=False, cid=""):
         sched_html = f'<div class=jsched>{js}</div>'
     hist_html = ""
     if r["type"] in ("zfs-repl", "zfs-local", "removable"):   # target types that receive action intents
-        hist_html = (f'<div class=chistrow><button class=histbtn data-t="{n}" onclick="toggleHist(this,\'{nm}\')">'
+        hist_html = (f'<div class=chistrow><button class=histbtn data-t="{n}" onclick="toggleHist(this,{nj})">'
                      f'History</button><div class=chist hidden></div></div>')
     # collapsible job log - the real failure/warning lines captured from the journal (or backupninja log)
     log_html = ""
@@ -4631,10 +4642,10 @@ def _card(r, can_act, viewer=False, cid=""):
     if viewer:      # read-only: show the ACK'D state as a static badge, but no acknowledge control
         ack_html = ('<span class="ackbtn on" data-tip="acknowledged">✓ acknowledged</span>' if acked else "")
     elif acked:
-        ack_html = (f'<button class="ackbtn on" onclick="unackTarget(\'{nm}\')" '
+        ack_html = (f'<button class="ackbtn on" onclick="unackTarget({nj})" '
                     f'data-tip="acknowledged - click to clear">✓ acknowledged</button>')
     elif r["severity"] in ("WARN", "CRIT") and r["type"] != "aide":
-        ack_html = f'<button class=ackbtn onclick="ackTarget(\'{nm}\')">Acknowledge</button>'
+        ack_html = f'<button class=ackbtn onclick="ackTarget({nj})">Acknowledge</button>'
     else:
         ack_html = ""
     title = _esc(d["label"]) if d.get("label") else n     # schedule cards carry a friendly label
@@ -4788,7 +4799,7 @@ def _wrap_pane(p):
     .cards container gets a stable id so the live refresh can insert a newly-appeared card into it."""
     inner = "".join(c["html"] for c in p["cards"])
     return (f'<section class="pane grp" data-pane="{_esc(p["pid"])}">'
-            f'<button class="paneh" onclick="togglePane(\'{_esc(p["pid"])}\')">'
+            f'<button class="paneh" onclick="togglePane({_js(p["pid"])})">'
             f'<span class=pt>{_esc(p["label"])}</span><span class=pdot></span>'
             f'<span class=pchev>&#9662;</span></button>'
             f'<div class=pbody><div class="cards" id="{_pane_container_id(p["pid"])}">{inner}</div></div></section>')
@@ -4996,4 +5007,4 @@ def index(request: Request):
         <button class=modalx onclick="closeRec()">&times;</button></span></div>
       <div id=recbody class=modalbody></div>
     </div></div>
-  <script>var GP={{pct:{gpct},label:"{glabel}"}};</script>""")
+  <script>var GP={{pct:{gpct}}};</script>""")
