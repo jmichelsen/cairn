@@ -393,6 +393,7 @@ button{cursor:pointer}</style>
 
 def _login_page(bad):
     msg = ("too many sign-in attempts: wait a few minutes and try again" if bad == 2
+           else "this link no longer works: ask for a new one" if bad == 3
            else "invalid credentials" if bad else "")
     return HTMLResponse(LOGIN_HTML.replace(
         "{err}", f"<p style='color:#c0392b;margin:.2rem 0'>{msg}</p>" if msg else ""))
@@ -487,12 +488,19 @@ def privacy():
     """PUBLIC redirect to the privacy policy for Cairn and the Android client."""
     return RedirectResponse(PRIVACY_URL, status_code=302)
 
+# Legacy share links (`/login?token=...`) put the token in proxy logs, and let any page sign a browser
+# into an account of its choosing with a plain link. New links use `/login#token=...` (see LOGIN_HTML).
+# The query form is honoured until this date (UTC, epoch seconds; 0 = never again), then refused.
+LEGACY_TOKEN_LOGIN_UNTIL = int(os.environ.get("CAIRN_LEGACY_TOKEN_LOGIN_UNTIL", "1803859200"))  # 2027-03-01 00:00 UTC
+
 @app.get("/login", response_class=HTMLResponse)
 def login_form(request: Request, bad: int = 0, token: str = ""):
-    # Legacy share links (`/login?token=...`), still honoured so links already sent keep working. New links
-    # use `/login#token=...` (see LOGIN_HTML); the query form reaches access logs, which _RedactTokens scrubs.
     if token:
+        if time.time() >= LEGACY_TOKEN_LOGIN_UNTIL:
+            return _login_page(3)
         if _lookup_role(token):
+            print("[auth] a legacy /login?token= link was used; it stops working "
+                  + time.strftime("%Y-%m-%d", time.gmtime(LEGACY_TOKEN_LOGIN_UNTIL)), flush=True)
             return _sign_in_cookie(token, 30 * DAY, _edge_scheme(request))
         bad = 1
     return _login_page(bad)

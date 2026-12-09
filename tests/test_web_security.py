@@ -174,3 +174,16 @@ def test_requested_by_cannot_be_forged():
     with api.db() as c:
         who = c.execute("SELECT requested_by FROM intents WHERE target_id=? ORDER BY id DESC", (tid,)).fetchone()[0]
     assert who == "ui:bootstrap-admin"
+
+
+# ---- S13: the legacy /login?token= form has an end date ------------------------------------------
+def test_legacy_query_token_login_works_until_its_end_date(monkeypatch):
+    api._seed_tokens()
+    w = _web()
+    monkeypatch.setattr(api, "LEGACY_TOKEN_LOGIN_UNTIL", api.time.time() + 3600)
+    r = w.get("/login?token=test-admin-token")
+    assert r.status_code == 302 and "bm_token=" in r.headers["set-cookie"]
+    monkeypatch.setattr(api, "LEGACY_TOKEN_LOGIN_UNTIL", api.time.time() - 1)
+    r = w.get("/login?token=test-admin-token")
+    assert r.status_code == 200 and "set-cookie" not in r.headers
+    assert "this link no longer works" in r.text
