@@ -89,14 +89,67 @@ def _pw_verify(pw, stored):
     except Exception:
         return False
 
+_PW_DUMMY = _pw_hash("not a real password")   # hashed for an unknown user, so it costs the same time
+
 def _verify_user(username, password):
-    """Return the account's role if username+password check out (and the account is active), else None."""
+    """Return the account's role if username+password check out (and the account is active), else None.
+    An unknown username still runs one hash, so the time taken does not tell names apart."""
     if not username or not password:
         return None
     with db() as c:
         r = c.execute("SELECT pass_hash,role FROM users WHERE username=? AND active=1",
                       (username,)).fetchone()
-    return r["role"] if (r and _pw_verify(password, r["pass_hash"])) else None
+    ok = _pw_verify(password, r["pass_hash"] if r else _PW_DUMMY)
+    return r["role"] if (r and ok) else None
+
+# Password guessing backoff (in memory: a restart forgets it, which only ever errs toward letting a
+# real user in). Failures within LOGIN_WINDOW are counted per username and per client address; past
+# the free tries each further failure doubles the wait, capped at LOGIN_MAX_WAIT.
+LOGIN_WINDOW = 15 * 60
+LOGIN_FREE_USER, LOGIN_FREE_IP = 5, 20
+LOGIN_MAX_WAIT = 15 * 60
+_login_fails = {}   # key -> [count, first_ts, last_ts]
+
+def _client_ip(request):
+    return (request.headers.get("cf-connecting-ip") or request.headers.get("x-real-ip")
+            or (request.client.host if request.client else "") or "?").strip()
+
+def _login_keys(request, username):
+    keys = [("ip", _client_ip(request), LOGIN_FREE_IP)]
+    if username:
+        keys.append(("user", username.lower(), LOGIN_FREE_USER))
+    return keys
+
+def _login_wait(keys, now=None):
+    """Seconds this sign-in must still wait (0 = go ahead)."""
+    now = now or time.time()
+    wait = 0
+    for kind, val, free in keys:
+        f = _login_fails.get((kind, val))
+        if not f:
+            continue
+        if now - f[1] > LOGIN_WINDOW and now - f[2] > LOGIN_MAX_WAIT:
+            _login_fails.pop((kind, val), None)
+            continue
+        if f[0] >= free:
+            wait = max(wait, f[2] + min(LOGIN_MAX_WAIT, 2 ** (f[0] - free + 1)) - now)
+    return max(0, wait)
+
+def _login_failed(keys, now=None):
+    now = now or time.time()
+    if len(_login_fails) > 10000:   # bound the memory a spray of addresses can take
+        _login_fails.clear()
+    for kind, val, _free in keys:
+        f = _login_fails.get((kind, val))
+        if not f or (now - f[1] > LOGIN_WINDOW and now - f[2] > LOGIN_MAX_WAIT):
+            _login_fails[(kind, val)] = [1, now, now]
+        else:
+            f[0] += 1; f[2] = now
+
+def _login_ok(keys):
+    for kind, val, _free in keys:
+        if kind == "user":
+            _login_fails.pop((kind, val), None)
 
 def _mint_session(role, username):
     """Issue a short-lived session token for a password login (its role copied from the account),
@@ -338,8 +391,10 @@ button{cursor:pointer}</style>
 </script>"""
 
 def _login_page(bad):
+    msg = ("too many sign-in attempts: wait a few minutes and try again" if bad == 2
+           else "invalid credentials" if bad else "")
     return HTMLResponse(LOGIN_HTML.replace(
-        "{err}", "<p style='color:#c0392b;margin:.2rem 0'>invalid credentials</p>" if bad else ""))
+        "{err}", f"<p style='color:#c0392b;margin:.2rem 0'>{msg}</p>" if msg else ""))
 
 def _sign_in_cookie(cookie_tok, max_age, scheme):
     r = RedirectResponse("/", status_code=302)
@@ -448,13 +503,19 @@ async def login_submit(request: Request):
     username = form.get("username", [""])[0].strip()
     password = form.get("password", [""])[0]
     token = form.get("token", [""])[0].strip()
+    keys = _login_keys(request, username)
+    if _login_wait(keys):
+        return RedirectResponse("/login?bad=2", status_code=302)   # too many tries: no hash is run at all
     if username:  # named account -> mint a session token carrying the account's role
-        role = _verify_user(username, password)
+        import asyncio
+        role = await asyncio.to_thread(_verify_user, username, password)   # 200k rounds: off the event loop
         if role:
+            _login_ok(keys)
             applog.signed_in(username)
             return _sign_in_cookie(_mint_session(role, username), SESSION_TTL, _edge_scheme(request))
     elif token and _lookup_role(token):  # direct token (admin bootstrap, or a shared RO token)
         return _sign_in_cookie(token, 30 * DAY, _edge_scheme(request))
+    _login_failed(keys)
     return RedirectResponse("/login?bad=1", status_code=302)
 
 @app.post("/logout")

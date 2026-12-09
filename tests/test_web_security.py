@@ -76,3 +76,65 @@ def test_every_response_carries_the_security_headers():
         assert r.headers["x-frame-options"] == "DENY"
         assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
         assert r.headers["referrer-policy"] == "same-origin"
+
+
+# ---- S5: password guessing is slowed, the hash runs off the event loop ---------------------------
+def _try(w, user, pw, ip="198.51.100.7"):
+    r = w.post("/login", data={"username": user, "password": pw}, headers={"cf-connecting-ip": ip})
+    return r.headers["location"]
+
+
+def test_repeated_wrong_passwords_lock_the_username_then_refuse_without_hashing(monkeypatch):
+    _user("s5user")
+    w = _web()
+    for _ in range(api.LOGIN_FREE_USER):
+        assert _try(w, "s5user", "wrong") == "/login?bad=1"
+    calls = []
+    real = api._pw_verify
+    monkeypatch.setattr(api, "_pw_verify", lambda *a: calls.append(1) or real(*a))
+    assert _try(w, "s5user", PW, ip="203.0.113.9") == "/login?bad=2"   # even the right password waits
+    assert calls == []                                                   # and no hash was spent on it
+    assert "too many sign-in attempts" in w.get("/login?bad=2").text
+
+
+def test_lockout_lifts_after_the_wait(monkeypatch):
+    _user("s5wait")
+    w = _web()
+    for _ in range(api.LOGIN_FREE_USER):
+        _try(w, "s5wait", "wrong")
+    later = api.time.time() + api.LOGIN_MAX_WAIT + 1
+    monkeypatch.setattr(api.time, "time", lambda: later)
+    assert _try(w, "s5wait", PW) == "/"
+
+
+def test_one_address_spraying_usernames_is_throttled():
+    w = _web()
+    for i in range(api.LOGIN_FREE_IP):
+        assert _try(w, f"nobody{i}", "x", ip="192.0.2.50") == "/login?bad=1"
+    assert _try(w, "nobody-next", "x", ip="192.0.2.50") == "/login?bad=2"
+    assert _try(w, "nobody-next", "x", ip="192.0.2.51") == "/login?bad=1"   # another address is not
+
+
+def test_unknown_username_still_runs_a_hash(monkeypatch):
+    calls = []
+    real = api._pw_verify
+    monkeypatch.setattr(api, "_pw_verify", lambda *a: calls.append(1) or real(*a))
+    assert api._verify_user("no-such-user-s5", "guess") is None
+    assert calls == [1]
+
+
+def test_password_check_runs_in_a_worker_thread(monkeypatch):
+    import asyncio
+    _user("s5thread")
+    seen = []
+    real = api._verify_user
+
+    def on_loop():
+        try:
+            asyncio.get_running_loop()
+            return True
+        except RuntimeError:
+            return False
+    monkeypatch.setattr(api, "_verify_user", lambda *a: seen.append(on_loop()) or real(*a))
+    assert _try(_web(), "s5thread", PW) == "/"
+    assert seen == [False]          # no event loop in this thread: the hash did not block the server
