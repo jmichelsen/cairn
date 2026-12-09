@@ -316,6 +316,37 @@ A dataset passes with **3+ copies, 2+ media and 1+ off-site**; the overall badge
 every tier A dataset does (and fails if there are none). Each failing card says what's missing (no
 off-site copy, a stale removable drive, or a missing 3rd copy).
 
+## Restore drill
+
+The scorecard counts copies. The restore drill checks that one can be read back. About once a month,
+for each tier A dataset, the agent picks a few files at random from a copy, restores them into
+scratch space, hashes them, compares them with the source, and deletes them again. The card then
+says **Restore last proven 12 days ago**, and the 3-2-1 tile gets a fourth line, *restore proven*.
+
+What it reads from:
+
+- **A local replica** (a `zfs-repl` whose `dest` is on the same host): files come from the newest
+  snapshot the source and the copy share, read through `.zfs/snapshot` on both sides, so both are
+  frozen and any difference is a real one. The copy has to be mounted with its key loaded; cairn
+  never mounts or unlocks it.
+- **A removable drive**: files come from the dataset's folder on the drive and are compared with the
+  live dataset. A file edited or deleted since the last backup is skipped, not failed. It runs when
+  the drive is plugged in; an unplugged drive is just noted.
+- **Not yet: the off-site copy another agent holds.** The pair card says so, so a local pass is
+  never read as proof of the vault's copy.
+
+Results: **pass** (every file matched), **failed** (a file read back differently or could not be
+read: a CRIT alert, retried daily), or **not run** (the copy is unreachable: unmounted, locked,
+unplugged, on another host). The 3-2-1 pass/fail itself does not change.
+
+It only reads the dataset and the copy. The one place it writes is its scratch directory
+(`~/.cache/cairn/drill`, or `CAIRN_DRILL_SCRATCH`), and it refuses a scratch directory inside a
+dataset, a copy, a removable drive or a backup repo from `targets.yaml`. A file over 256 MB is
+compared by its first 256 MB. ZFS copies are drilled in the agent's off-peak hours
+(`CAIRN_RECOVER_WALK_HOURS`); **Test restore** on a card runs one now. History is at
+`GET /api/v1/backup/drills`. It needs an execute-capable agent on 0.55 or newer; settings are in
+[AGENT.md](AGENT.md).
+
 ## Using the dashboard
 
 - **Cards** are grouped per agent (the agent tiles double as tabs). Click a severity count in the
@@ -602,6 +633,7 @@ phase0/   notify.sh             email/Gotify sender: per-severity routing, diges
 phase1/   api.py                control plane: report ingest, intent routing, views, dashboard
           collector.py          target adapters + action command builders
           sanoid_parser.py      freshness thresholds from sanoid.conf
+          drill.py              restore drill: read files back from a copy and compare
           schema.sql            SQLite schema
           cairn-token.py  cairn-user.py   token and account admin
           zfs-perms.py          works out and grants the ZFS delegations a host needs
