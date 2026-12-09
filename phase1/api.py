@@ -1834,8 +1834,8 @@ def _link_suggest(conn, agent, removable, suggestions, now):
     for s in suggestions:
         ds = (s.get("dataset") or "").strip()
         sub = (s.get("subpath") or s.get("dest_subpath") or "").strip("/")
-        if not ds or not sub:
-            continue
+        if not ds or not sub or _cmd.subpath_error(s.get("subpath") or s.get("dest_subpath")):
+            continue          # a folder that would leave the drive is never stored, even as a suggestion
         keep.add(ds)
         meta = json.dumps({"census": s["census"]}) if s.get("census") else None
         conn.execute(
@@ -1954,6 +1954,9 @@ async def agent_removable_links_push(request: Request):
             conn.commit()
             return {"ok": True}
         if op == "relocate":                  # agent moved the tree on-drive; record its new subpath
+            bad = _cmd.subpath_error(body.get("dest_subpath"))
+            if bad:
+                return JSONResponse({"detail": bad}, status_code=400)
             conn.execute("UPDATE removable_links SET dest_subpath=? WHERE agent=? AND removable=? AND dataset=?",
                          ((body.get("dest_subpath") or "").strip("/"), agent, removable, ds)); conn.commit()
             return {"ok": True}
@@ -1976,6 +1979,8 @@ async def removable_links_confirm(request: Request):
         if body.get("id"):
             row = conn.execute("SELECT removable,dataset,dest_subpath FROM removable_links WHERE id=?",
                                (int(body["id"]),)).fetchone()
+            if row and _cmd.subpath_error(row["dest_subpath"]):
+                raise HTTPException(400, _cmd.subpath_error(row["dest_subpath"]))
             if row and _dataset_encrypted(conn, row["dataset"]) and not allow_plaintext:
                 raise HTTPException(409, ENC_REMOVABLE_MSG.format(ds=row["dataset"]))
             conn.execute("UPDATE removable_links SET confirmed=1, updated_ts=?, "
@@ -1990,6 +1995,8 @@ async def removable_links_confirm(request: Request):
         dest = (body.get("dest_subpath") or "").strip()
         if not removable or not dataset:
             raise HTTPException(400, "removable and dataset (or id) required")
+        if _cmd.subpath_error(dest):      # before any strip("/"): '/etc' is refused, not turned into 'etc'
+            raise HTTPException(400, _cmd.subpath_error(dest))
         if _dataset_encrypted(conn, dataset) and not allow_plaintext:
             raise HTTPException(409, ENC_REMOVABLE_MSG.format(ds=dataset))
         agent = (body.get("agent") or "").strip() or _removable_agent(conn, removable)

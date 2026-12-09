@@ -367,7 +367,10 @@ def do_execute(cfg):
             if not srcp or not sub:
                 api_call("POST", f"/api/v1/backup/intents/{iid}/result",
                          {"ok": False, "output": f"no source/subpath for dataset '{ds}'"}); continue
-            dest = os.path.join(pr["mount"], sub)
+            dest, why = C.removable_confine(pr["mount"], sub)   # the folder comes from the API: keep it on the drive
+            if why:
+                api_call("POST", f"/api/v1/backup/intents/{iid}/result",
+                         {"ok": False, "output": f"refused: {why}"}); continue
             if tier in ("content", "auto"):     # one "Verify content": xattrs if tagged, else full hash
                 tier = "xattr" if C.drive_tagged_fraction(dest) >= 0.8 else "hash"
             if tier in ("xattr", "hash"):

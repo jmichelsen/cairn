@@ -1175,12 +1175,42 @@ def removable_write_state(t, **kw):
     except OSError:
         pass
 
-def _removable_dest(t):
-    """Absolute path the backup writes INTO: <mount>/<dest_subpath>."""
-    mount = t.get("mount"); sub = (t.get("dest_subpath") or "").strip("/")
+def subpath_error(sub):
+    """Why a link's folder (a drive-relative path that arrives over the API) is not acceptable, or
+    None. Pure text check, shared by the API (which has no drive to look at): no absolute path, no
+    `..` segment, no control characters. The agent ALSO resolves the real path (removable_confine):
+    this check alone can't see a symlink on the drive."""
+    sub = str(sub or "")
+    if any(ord(c) < 32 or ord(c) == 127 for c in sub):
+        return "folder name has a control character"
+    if sub.startswith("/"):
+        return "folder must be a path on the drive, not an absolute path"
+    if ".." in sub.split("/"):
+        return "folder can't contain '..'"
+    return None
+
+def removable_confine(mount, sub):
+    """Resolve <mount>/<sub> and make sure it is still on the drive. dest_subpath is the one value
+    from the wire that becomes a path (rsync --delete writes into it), so it is resolved here, on
+    the agent, symlinks included, and anything that lands outside the mount is refused.
+    Returns (path, None) or (None, why)."""
     if not mount:
-        return None
-    return os.path.join(mount, sub) if sub else mount
+        return None, "no mount"
+    sub = str(sub or "").strip("/")
+    if not sub:
+        return mount, None
+    if "\0" in sub:
+        return None, f"folder {sub!r} escapes the drive"
+    path = os.path.join(mount, sub)
+    root = os.path.realpath(mount); real = os.path.realpath(path)
+    if real != root and not real.startswith(root.rstrip(os.sep) + os.sep):
+        return None, f"folder '{sub}' escapes the drive ({mount})"
+    return path, None
+
+def _removable_dest(t):
+    """Absolute path the backup writes INTO: <mount>/<dest_subpath>. None when there is no mount or
+    the folder would leave the drive (removable_confine)."""
+    return removable_confine(t.get("mount"), t.get("dest_subpath"))[0]
 
 def _removable_log_path(t):
     """Persistent rsync log for this removable target - appended each real run so a backup can be
@@ -2882,7 +2912,9 @@ def build_command(action, t, opts=None):
         tool = t.get("tool", "rsync")
         if tool != "rsync":
             return None, f"backup tool '{tool}' not supported yet (rsync only)"
-        dest = _removable_dest(t)
+        dest, why = removable_confine(t.get("mount"), t.get("dest_subpath"))
+        if t.get("mount") and why:
+            return None, why
         if not src or not dest:
             return None, "removable target needs source + mount"
         dry = bool(opts.get("dryrun"))

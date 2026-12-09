@@ -652,3 +652,70 @@ def test_bound_agent_token_cannot_act_as_another_agent():
               json.dumps({"agent": "vault", "ts": int(time.time()), "statuses": []}).encode())
     ok.state.agent_bound = "vault"
     assert asyncio.run(api.report(ok))["ok"] is True
+
+
+# ---- S2 (2026-12-08 review): a link's folder must stay on the drive --------------------------------
+def _post_link(body):
+    import asyncio
+    return asyncio.run(api.removable_links_confirm(
+        _req("/api/v1/backup/removable-links", "POST", {}, json.dumps(body).encode())))
+
+
+def test_link_confirm_rejects_dotdot_and_absolute_folders():
+    from fastapi import HTTPException
+    with api.db() as conn:
+        conn.execute("INSERT INTO targets(name,type,source,dest,agent,enabled) VALUES(?,?,?,?,?,1)",
+                     ("usbT", "removable", "", "", "local"))
+        conn.commit()
+    for bad in ("../../home/someone/Documents", "cairn/../../etc", "..", "/home/someone/Documents"):
+        try:
+            _post_link({"removable": "usbT", "dataset": "photosT", "dest_subpath": bad})
+            raise AssertionError(f"accepted {bad!r}")
+        except HTTPException as e:
+            assert e.status_code == 400, bad
+    with api.db() as conn:
+        assert api._links_for(conn, removable="usbT") == []
+    assert _post_link({"removable": "usbT", "dataset": "photosT", "dest_subpath": "cairn/photosT"})["ok"]
+    with api.db() as conn:
+        assert [L["dest_subpath"] for L in api._links_for(conn, removable="usbT")] == ["cairn/photosT"]
+
+
+def test_agent_relocate_push_cannot_store_a_folder_outside_the_drive():
+    import asyncio
+    with api.db() as conn:
+        api._link_confirm(conn, "local", "usbR", "photosR", "cairn/photosR", 1)
+
+    def push(sub):
+        return asyncio.run(api.agent_removable_links_push(_req(
+            "/api/v1/backup/agent/removable-links", "POST", {},
+            json.dumps({"agent": "local", "removable": "usbR", "op": "relocate",
+                        "dataset": "photosR", "dest_subpath": sub}).encode())))
+    for bad in ("../../home/someone", "/home/someone"):
+        res = push(bad)
+        assert getattr(res, "status_code", 200) == 400, bad
+        with api.db() as conn:
+            assert api._links_for(conn, removable="usbR")[0]["dest_subpath"] == "cairn/photosR"
+    assert push("cairn/host/photosR")["ok"]
+
+
+def test_link_suggest_drops_folders_outside_the_drive():
+    with api.db() as conn:
+        api._link_suggest(conn, "local", "usbS", [{"dataset": "evil", "subpath": "../../etc", "score": 1},
+                                                   {"dataset": "fine", "subpath": "bk/fine", "score": 1}], 5)
+        assert [L["dataset"] for L in api._links_for(conn, removable="usbS")] == ["fine"]
+
+
+def test_confirming_a_stored_link_with_a_bad_folder_is_refused():
+    # a row written before the check existed must not be promotable by id
+    from fastapi import HTTPException
+    with api.db() as conn:
+        lid = conn.execute("INSERT INTO removable_links(agent,removable,dataset,dest_subpath,confirmed,updated_ts) "
+                           "VALUES('local','usbO','old','../../etc',0,1) RETURNING id").fetchone()[0]
+        conn.commit()
+    try:
+        _post_link({"id": lid})
+        raise AssertionError("confirmed a link whose folder leaves the drive")
+    except HTTPException as e:
+        assert e.status_code == 400
+    with api.db() as conn:
+        assert api._links_for(conn, removable="usbO")[0]["confirmed"] == 0

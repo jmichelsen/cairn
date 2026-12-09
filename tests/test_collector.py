@@ -1426,3 +1426,37 @@ def test_schedules_custom_units_label_and_do_not_collide(monkeypatch):
     out = collector.adapter_schedules({"units": units}, collector.DEFAULT_THRESHOLDS, 1000)
     assert [s["name_suffix"] for s in out] == ["borg-home", "borg-etc"]
     assert [json.loads(s["detail_json"])["backs_up"] for s in out] == ["borg home", "borg etc"]
+
+
+# ---- S2 (2026-12-08 review): a link's folder must stay on the drive --------------------------------
+def test_backup_now_refuses_a_folder_that_climbs_out_of_the_drive(tmp_path):
+    mount = tmp_path / "mnt" / "usb"; mount.mkdir(parents=True)
+    victim = tmp_path / "home" / "docs"; victim.mkdir(parents=True)
+    t = dict(_REMOVABLE_T, mount=str(mount), dest_subpath="../../home/docs", mirror=True)
+    cmd, err = collector.build_command("backup-now", t)
+    assert cmd is None and "escapes the drive" in err
+    assert collector._removable_dest(t) is None        # no caller can get the outside path either
+
+
+def test_backup_now_refuses_a_symlink_on_the_drive_that_points_outside(tmp_path):
+    mount = tmp_path / "usb"; mount.mkdir()
+    victim = tmp_path / "docs"; victim.mkdir()
+    os.symlink(str(victim), str(mount / "link"))
+    for sub in ("link", "link/inner"):
+        cmd, err = collector.build_command("backup-now", dict(_REMOVABLE_T, mount=str(mount), dest_subpath=sub))
+        assert cmd is None and "escapes the drive" in err
+
+
+def test_backup_now_keeps_folders_inside_the_drive(tmp_path):
+    mount = tmp_path / "usb"; mount.mkdir()
+    for sub in ("photos", "cairn/host/photos", "/photos/", "a/../photos"):
+        cmd, err = collector.build_command("backup-now", dict(_REMOVABLE_T, mount=str(mount), dest_subpath=sub))
+        assert err is None and cmd[-1].startswith(str(mount) + "/")
+
+
+def test_subpath_error_names_dotdot_and_absolute_paths():
+    assert collector.subpath_error("cairn/host/photos") is None
+    assert collector.subpath_error("") is None
+    for bad in ("..", "../x", "a/../../b", "a/..", "/etc", "/mnt/usb/photos", "a\x00b", "a\nb"):
+        assert collector.subpath_error(bad), bad
+    assert collector.subpath_error("my..photos") is None     # dots inside a name are fine
