@@ -269,6 +269,49 @@ async def auth_gate(request: Request, call_next):
     return JSONResponse({"detail": "unauthorized" if role is None else "forbidden (read-only account)"},
                         status_code=401 if role is None else 403)
 
+def _edge_scheme(request):
+    """The scheme the browser used, as Cloudflare saw it (CF-Visitor), else the proxy's
+    X-Forwarded-Proto, else the connection's own. Behind the proxy the connection is always http, so
+    the cookie's Secure flag and HSTS must come from the headers. A client can forge these, but only
+    to make its own cookie stricter or to be redirected to https, so trusting them is safe."""
+    v = request.headers.get("cf-visitor", "")
+    if v:
+        try:
+            sch = (json.loads(v) or {}).get("scheme")
+            if sch in ("http", "https"):
+                return sch
+        except (ValueError, TypeError, AttributeError):
+            pass
+    fp = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return fp if fp in ("http", "https") else request.url.scheme
+
+HSTS = "max-age=15552000"   # 180 days, this host only (no includeSubDomains: other hosts aren't ours to pin)
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",                       # action buttons must not be framed (clickjacking)
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "Referrer-Policy": "same-origin",
+}
+
+@app.middleware("http")
+async def https_and_headers(request: Request, call_next):
+    """A browser that reached the site over plain http through Cloudflare is sent to https before
+    anything is served, so a cookie is never set (or a password typed) over http. Only browser page
+    loads are redirected: an agent or script on http keeps working. Every response gets the security
+    headers, and HSTS when it went out over https."""
+    edge_http = '"scheme":"http"' in request.headers.get("cf-visitor", "").replace(" ", "")
+    if edge_http and request.method in ("GET", "HEAD") and "text/html" in request.headers.get("accept", ""):
+        host = request.headers.get("host", "")
+        if host and re.fullmatch(r"[A-Za-z0-9.-]+(:\d+)?", host):
+            q = ("?" + request.url.query) if request.url.query else ""
+            return RedirectResponse(f"https://{host}{request.url.path}{q}", status_code=301)
+    resp = await call_next(request)
+    for k, v in SECURITY_HEADERS.items():
+        resp.headers.setdefault(k, v)
+    if _edge_scheme(request) == "https":
+        resp.headers.setdefault("Strict-Transport-Security", HSTS)
+    return resp
+
 LOGIN_HTML = """<!doctype html><meta charset=utf-8><title>Cairn login</title>
 <link rel=icon href=/favicon.svg type=image/svg+xml><link rel=icon href=/favicon.ico sizes=any>
 <style>body{font:15px system-ui,sans-serif;display:grid;place-items:center;height:90vh;margin:0}
@@ -394,7 +437,7 @@ def login_form(request: Request, bad: int = 0, token: str = ""):
     # use `/login#token=...` (see LOGIN_HTML); the query form reaches access logs, which _RedactTokens scrubs.
     if token:
         if _lookup_role(token):
-            return _sign_in_cookie(token, 30 * DAY, request.url.scheme)
+            return _sign_in_cookie(token, 30 * DAY, _edge_scheme(request))
         bad = 1
     return _login_page(bad)
 
@@ -409,9 +452,9 @@ async def login_submit(request: Request):
         role = _verify_user(username, password)
         if role:
             applog.signed_in(username)
-            return _sign_in_cookie(_mint_session(role, username), SESSION_TTL, request.url.scheme)
+            return _sign_in_cookie(_mint_session(role, username), SESSION_TTL, _edge_scheme(request))
     elif token and _lookup_role(token):  # direct token (admin bootstrap, or a shared RO token)
-        return _sign_in_cookie(token, 30 * DAY, request.url.scheme)
+        return _sign_in_cookie(token, 30 * DAY, _edge_scheme(request))
     return RedirectResponse("/login?bad=1", status_code=302)
 
 @app.post("/logout")
