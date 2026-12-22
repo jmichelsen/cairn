@@ -1716,6 +1716,34 @@ def agent_doctor(name: str):
         found = [f for f in fleet_doctor(conn) if f["agent"] == name]
     return {"agent": name, "known": known, "findings": found, "version": CAIRN_VERSION}
 
+def _removable_link_fallback(conn, agent, s, now):
+    """A detached removable whose host state file is missing reports "never backed up by cairn" even
+    when cairn did sync it (drives synced before the agent wrote that file on reap). The agent can't
+    see removable_links, so fill the date in here: newest confirmed link stamp for this agent+drive.
+    Mirrors adapter_removable's detached branch (reasons line, WARN past the grace, weekly push)."""
+    try:
+        d = json.loads(s.get("detail_json") or "{}")
+    except (ValueError, TypeError):
+        return
+    if d.get("last_backup_ts") or d.get("attached") or not d.get("removable"):
+        return
+    row = conn.execute("SELECT MAX(last_backup_ts) m FROM removable_links WHERE agent=? AND removable=? "
+                       "AND confirmed=1 AND last_backup_ts IS NOT NULL", (agent, s.get("name"))).fetchone()
+    last = row["m"] if row else None
+    if not last or last > now:
+        return
+    dw = int(d.get("detach_warn_d") or 45)
+    rd = int(d.get("remind_every_d") or 7)
+    d["last_backup_ts"] = last
+    d["reasons"] = [f"detached · last backup {(now - last) // 86400}d ago"]
+    if now - last >= dw * 86400:
+        s["severity"] = "WARN"
+        d["reasons"].append(f"over {dw}d since last sync - plug it in to refresh the 2nd copy")
+        d["notify_hint"] = {"force_gotify": True, "cooldown": rd * 86400}
+    s["last_run_ts"] = last
+    s["detail_json"] = json.dumps(d)
+
+
 @app.post("/api/v1/backup/report")
 async def report(request: Request):
     """An agent reports its host's status. Upserts targets (ownership = reporting agent) +
@@ -1754,6 +1782,8 @@ async def report(request: Request):
             name = s.get("name")
             if not name:
                 continue
+            if s.get("type") == "removable":
+                _removable_link_fallback(conn, agent, s, now)
             tid = conn.execute("""INSERT INTO targets(name,type,source,dest,tier,location,encrypted,agent,enabled)
                 VALUES(?,?,?,?,?,?,?,?,1)
                 ON CONFLICT(agent,name) DO UPDATE SET type=excluded.type,source=excluded.source,dest=excluded.dest,

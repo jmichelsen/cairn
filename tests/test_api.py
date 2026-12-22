@@ -967,3 +967,40 @@ def test_an_ack_stored_before_the_upgrade_still_holds(monkeypatch):
     sent.clear()
     _report_from("homeS11c", [_bad("oldackS11", "lag 26h")])
     assert sent == []
+
+
+# ---- detached removable: fall back to the server's confirmed link stamp -----------------------
+def _rem(name="seagate-T"):
+    return {"name": name, "type": "removable", "severity": "OK",
+            "detail_json": json.dumps({"removable": True, "attached": False,
+                                       "reasons": ["detached · never backed up by cairn"]})}
+
+
+def _latest_detail(name):
+    with api.db() as c:
+        r = c.execute("SELECT s.severity sev, s.detail_json d FROM status s JOIN targets t ON t.id=s.target_id "
+                      "WHERE t.name=? ORDER BY s.ts DESC, s.id DESC LIMIT 1", (name,)).fetchone()
+    return r["sev"], json.loads(r["d"])
+
+
+def test_detached_removable_uses_link_stamp_when_state_file_missing(monkeypatch):
+    sent = []
+    monkeypatch.setattr(api, "dispatch_alert", lambda *a, **k: sent.append((a, k)))
+    now = int(time.time())
+    with api.db() as c:
+        c.execute("INSERT INTO removable_links(agent,removable,dataset,dest_subpath,confirmed,last_backup_ts,updated_ts) "
+                  "VALUES('acktest','seagate-T','ds','ds',1,?,?)", (now - 55 * 86400, now))
+    _report([_rem()], now)
+    sev, d = _latest_detail("seagate-T")
+    assert sev == "WARN"
+    assert d["reasons"][0] == "detached · last backup 55d ago"
+    assert "over 45d" in d["reasons"][1]
+    assert d["notify_hint"] == {"force_gotify": True, "cooldown": 7 * 86400}
+    assert sent and sent[0][1].get("force_gotify") is True
+
+
+def test_detached_removable_without_link_stays_never_backed_up():
+    now = int(time.time())
+    _report([_rem("seagate-none")], now)
+    sev, d = _latest_detail("seagate-none")
+    assert sev == "OK" and d["reasons"] == ["detached · never backed up by cairn"]

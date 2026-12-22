@@ -1613,7 +1613,9 @@ def adapter_removable(t, defaults, now):
     pr = removable_probe(t)
     last = _removable_last_backup(t, pr)
     detail = dict(tool=tool, removable=True, attached=pr["attached"], mounted=pr["mounted"],
-                  mount=pr["mount"], location=t.get("location", "removable"))
+                  mount=pr["mount"], location=t.get("location", "removable"),
+                  detach_warn_d=int(t.get("detach_warn_d", defaults.get("removable_detach_warn_d", 45))),
+                  remind_every_d=int(t.get("remind_every_d", 7)))
     if last:
         detail["last_backup_ts"] = last
     caps = {"backupable": False}
