@@ -14,12 +14,12 @@ ENV DEBIAN_FRONTEND=noninteractive PIP_DISABLE_PIP_VERSION_CHECK=1
 COPY requirements.lock /tmp/requirements.lock
 RUN pip install --no-cache-dir -r /tmp/requirements.lock
 
-# ---- ci: adds nodejs (for check_js's `node --check`) + pytest, then RUNS the checks as the final layer.
+# ---- ci: adds nodejs (for check_js's `node --check`), curl (notify.sh pushes with it) + pytest, then RUNS the checks as the final layer.
 # A failed `docker build --target ci` IS a failed test stage. Only the source COPY + this RUN re-run when
 # code changes; the deps/apt/pip layers above stay cached. ----
 FROM deps AS ci
 ENV PYTHONDONTWRITEBYTECODE=1
-RUN apt-get update -qq && apt-get install -y --no-install-recommends nodejs && rm -rf /var/lib/apt/lists/*
+RUN apt-get update -qq && apt-get install -y --no-install-recommends nodejs curl && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir pytest httpx   # httpx: FastAPI TestClient (tests/test_activity.py)
 WORKDIR /src
 COPY phase0 /src/phase0
