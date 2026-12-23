@@ -4707,7 +4707,10 @@ async function doRestore(btn){
 </script>"""
 
 def _drill_btn(r, label="Test restore"):
-    """Queue a restore drill of this target's copy now (the monthly one runs by itself)."""
+    """Queue a restore drill of this target's copy now (the monthly one runs by itself). Empty for an
+    agent older than 0.55, which would answer "unknown action"."""
+    if r.get("agent_no_drill"):
+        return ""
     return (f'<button onclick="drillNow({_js(r["name"])},{_js(r.get("agent") or "")})" '
             f'title="read a few random files back from the copy into scratch space and compare them with '
             f'the source (read-only)">{_esc(label)}</button>')
@@ -5735,6 +5738,20 @@ def _shell(inner):
 def _slug(s):
     return re.sub(r"[^a-z0-9]+", "-", (s or "").lower()).strip("-")
 
+DRILL_MIN_AGENT = (0, 55)
+
+def _ver_tuple(v):
+    m = re.match(r"\s*v?(\d+)\.(\d+)", v or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+def _annotate_no_drill(conn, rows):
+    """Flag rows owned by an agent that reports a version older than 0.55 (no restore drill there).
+    An agent with no reported version is left alone: the button shows, as before."""
+    old = {a["name"] for a in conn.execute("SELECT name, agent_version FROM agents").fetchall()
+           if _ver_tuple(a["agent_version"]) and _ver_tuple(a["agent_version"]) < DRILL_MIN_AGENT}
+    for r in rows:
+        r["agent_no_drill"] = r.get("agent") in old
+
 def _live_model(conn, viewer):
     """The ordered dashboard model, shared by the full page (index) AND the /cards live-refresh
     endpoint so the two can never drift. Returns (rows, pair_views, capable, agent_order) with pair
@@ -5742,6 +5759,7 @@ def _live_model(conn, viewer):
     rows = latest_status(conn)
     capable = {x["name"] for x in conn.execute(
         "SELECT name FROM agents WHERE can_execute=1").fetchall()}
+    _annotate_no_drill(conn, rows)
     _annotate_drills(conn, rows, viewer)   # before pairing: a pair card shares these row dicts
     _annotate_loss(conn, rows)
     _annotate_churn(rows)
