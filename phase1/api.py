@@ -32,6 +32,7 @@ import notify_selftest      # dead-man's-switch: verify the alert DELIVERY path 
 import applog               # the debug log (vendored; activity.py holds cairn's rules)
 import applog.asgi
 import activity
+import churn                # quiet-change alarm: is a dataset changing far more or less than usual
 DAY = 86400
 
 from contextlib import asynccontextmanager
@@ -41,6 +42,7 @@ async def _lifespan(app):
     _start_heartbeat_task()   # defined below; the notify self-test loop (no-op unless configured)
     _start_digest_task()      # once-daily email-digest flush (no-op unless CAIRN_DIGEST_HOUR set)
     _start_db_backup_task()   # nightly consistent SQLite copy for file-level backups (borg etc.)
+    _start_churn_task()       # quiet-change alarm (no-op unless CAIRN_CHURN_ALARM=on)
     yield
 
 app = FastAPI(title="Cairn", version="1.0", lifespan=_lifespan)
@@ -1395,6 +1397,100 @@ def _start_heartbeat_task():
             await asyncio.sleep(KUMA_INTERVAL)
     asyncio.get_event_loop().create_task(_loop())
     print(f"[heartbeat] notify self-test heartbeat every {KUMA_INTERVAL}s -> uptime-kuma", flush=True)
+
+# ---- quiet-change alarm ----
+# Off unless CAIRN_CHURN_ALARM is on: nothing is computed, shown or sent. GET /api/v1/backup/churn works
+# either way and says what it would report. Reads only status rows agents already send.
+CHURN_ON = os.environ.get("CAIRN_CHURN_ALARM", "off").strip().lower() in ("1", "on", "true", "yes")
+CHURN_EVERY_S = 3600
+_CHURN = {}              # (agent, dataset) -> finding, from the last hourly look
+
+def _churn_scan(conn, now=None):
+    """One entry per ZFS dataset an agent sends or watches: {agent, name, dataset, days, finding}. Received
+    copies are left out, since their source speaks for them. A parent whose finding is mostly a child's
+    (`used` includes children) is left to the child."""
+    now = now or int(time.time()); out = {}
+    ts = [dict(r) for r in conn.execute(
+        "SELECT t.id, t.name, t.type, t.source, t.dest, IFNULL(t.agent,'') agent, "
+        "(SELECT detail_json FROM status WHERE target_id=t.id ORDER BY ts DESC LIMIT 1) detail_json "
+        "FROM targets t WHERE t.enabled=1 AND t.type IN ('zfs-repl','zfs-local') AND t.source IS NOT NULL "
+        "ORDER BY t.type='zfs-local', t.id").fetchall()]       # a replication target speaks first
+    dests = {t["dest"] for t in ts if t["type"] == "zfs-repl" and t["dest"]}
+    for t in ts:
+        k = (t["agent"], t["source"]); d = _detail(t)
+        if k in out or (t["type"] == "zfs-local" and (d.get("pool_only") or d.get("source_agent") or t["source"] in dests)):
+            continue
+        samples = churn.clean(tuple(r) for r in conn.execute(
+            "SELECT ts, physical_size, logical_size FROM status WHERE target_id=? AND ts>=? ORDER BY ts",
+            (t["id"], now - (churn.BASE_DAYS + churn.HOLD_DAYS + 2) * DAY)))
+        out[k] = {"agent": t["agent"], "name": t["name"], "dataset": t["source"],
+                  "days": churn.measured_days(samples), "finding": churn.check(samples)}
+    for (ag, ds), e in out.items():
+        f = e["finding"]
+        if f and f["kind"] == "written" and any(
+                a == ag and c.startswith(ds + "/") and x["finding"] and x["finding"]["kind"] == "written"
+                and x["finding"]["amount"] >= f["amount"] / 2 for (a, c), x in out.items()):
+            e["finding"] = None
+    for e in out.values():
+        if e["finding"]:
+            e["finding"].update(_churn_words(e["finding"]))
+    return list(out.values())
+
+def _churn_words(f):
+    """title, line and sub of a finding, in words."""
+    size = lambda b: _cap(b) if b >= 1e6 else "almost nothing"
+    over = "a day" if f["days"] < 1.5 else f"{f['days']:.0f} days"
+    if f["kind"] == "removed":
+        return {"title": "far more deleted than usual",
+                "line": f"{f['share']:.0%} of the data was deleted within {over}",
+                "sub": f"{size(f['amount'])} gone; on a usual day {size(f['usual'])}"}
+    if f["kind"] == "written":
+        return {"title": "far more changed than usual", "line": f"{size(f['amount'])} written within {over}",
+                "sub": f"on a usual day {size(f['usual'])}"}
+    amount = size(f["amount"])
+    return {"title": "no changes, unlike usual", "line": f"{amount[0].upper()}{amount[1:]} written for {over}",
+            "sub": f"on a usual day {size(f['usual'])}; check that what writes here is still running"}
+
+def _churn_once():
+    """Look at every dataset, remember the findings for the cards, and alert. One alert per dataset and
+    kind for as long as the finding can stay up; more of the same after that alerts again."""
+    global _CHURN
+    with db() as conn:
+        found = [e for e in _churn_scan(conn) if e["finding"]]
+    _CHURN = {(e["agent"], e["dataset"]): e["finding"] for e in found}
+    for e in found:
+        f = e["finding"]; urgent = f["kind"] != "quiet"
+        what = ("\nIf this wasn't you: stop replication and snapshot pruning before they carry it further, "
+                "then look at the older snapshots." if urgent else "")
+        dispatch_alert("WARN", f"{e['name']}: {f['title']}",
+                       f"[{e['agent']}] {e['dataset']}: {f['line']} ({f['sub']}).{what}",
+                       f"churn-{e['agent']}-{e['name']}-{f['kind']}", force_gotify=urgent,
+                       cooldown=(churn.HOLD_DAYS + 1) * DAY)
+    return found
+
+def _start_churn_task():
+    """Launch the hourly look (called from lifespan startup). No-op unless CAIRN_CHURN_ALARM is on."""
+    if not CHURN_ON:
+        print("[churn] CAIRN_CHURN_ALARM is off - quiet-change alarm disabled", flush=True)
+        return
+    import asyncio
+    async def _loop():
+        loop = asyncio.get_event_loop()
+        while True:
+            try:
+                await loop.run_in_executor(None, applog.in_job("churn")(_churn_once))
+            except Exception as e:
+                print(f"[churn] loop error: {e}", flush=True)
+            await asyncio.sleep(CHURN_EVERY_S)
+    asyncio.get_event_loop().create_task(_loop())
+    print("[churn] quiet-change alarm: checking every hour", flush=True)
+
+@app.get("/api/v1/backup/churn")
+def churn_view():
+    """What the quiet-change alarm sees now, whether or not it is on: per dataset, the measured days behind
+    "usual" (it needs `min_days`) and the finding, if any. Sends nothing. (auth: admin/viewer)"""
+    with db() as conn:
+        return {"enabled": CHURN_ON, "min_days": churn.MIN_DAYS, "datasets": _churn_scan(conn)}
 
 # ---- daily email-digest flush ----
 # Notices routed to 'digest' (EMAIL_WARN=digest etc. in notify.sh) accumulate in a spool file;
@@ -3296,7 +3392,7 @@ button.scrubbtn[disabled]{opacity:.6;cursor:progress}
 .card .loss{margin-top:11px;font-size:12px;line-height:1.4;overflow-wrap:anywhere}
 .card .loss b{color:var(--ink);font-weight:600}
 .card .loss small{display:block;margin-top:3px;color:var(--mut);font-size:12px}
-#loss{padding:16px 26px} #loss:empty{display:none}
+#loss{padding:16px 26px} #loss:empty{display:none} #loss .stile+.stile{margin-top:16px}
 .lossrow{display:grid;grid-template-columns:minmax(90px,auto) 1fr;gap:4px 16px;margin-top:10px;font-size:13px;line-height:1.5;overflow-wrap:anywhere}
 .lossrow .lossp{color:var(--mut)}
 .card .drillnote{margin:4px 0 0 15px;color:var(--mut);font-size:11px;line-height:1.4}
@@ -5004,7 +5100,7 @@ def _pair_card(v, capable=frozenset(), viewer=False, cid=""):
             f'<span class=cs>{_esc(v["severity"])}</span></span></div>'
             f'{subtitle_html}'
             f'<div class=phalves>{half(R, "source")}{half(L, "off-site copy")}{legs_html}</div>'
-            f'{_loss_line(R.get("loss"))}{drill_html}{act_html}</div>')
+            f'{_churn_line(R.get("churn"))}{_loss_line(R.get("loss"))}{drill_html}{act_html}</div>')
 
 def _removable_links_html(r, viewer=False):
     """Dataset<->drive links on a removable card: confirmed links (dataset -> subpath + last backup)
@@ -5366,6 +5462,35 @@ def _loss_line(v):
         return ""
     return f'<div class="loss {v["state"]}"><b>{_esc(v["line"])}</b><small>{_esc(v["sub"])}</small></div>'
 
+def _annotate_churn(rows):
+    """r["churn"]: the quiet-change finding for this row's dataset. Nothing while the alarm is off."""
+    for r in rows:
+        f = _CHURN.get((r.get("agent") or "", r.get("source"))) if CHURN_ON and r["type"].startswith("zfs-") else None
+        if f:
+            r["churn"] = f
+
+def _churn_line(f):
+    """The card's line for it, with the restore line's look."""
+    if not f:
+        return ""
+    return (f'<div class="drill warn"><span class=drl><i></i>{_esc(f["line"])}</span>'
+            f'<small>{_esc(f["sub"])}. Seen {_esc(_ago(f["ts"]))}</small></div>')
+
+def _churn_html(rows, pair_views, multi_agent=False):
+    """The same for the whole fleet, above "what would I lose". Deletions first, then
+    writes, then quiet ones. Empty when nothing is unusual."""
+    found, seen = [], set()
+    for r in [v["r"] for v in pair_views] + rows:
+        f = r.get("churn"); k = (r.get("agent") or "", r.get("source"))
+        if f and k not in seen:
+            seen.add(k)
+            at = f" on {_esc(k[0])}" if multi_agent and k[0] else ""
+            found.append((("removed", "written", "quiet").index(f["kind"]), r["name"],
+                          f'<div class=lossrow><span class=lossp>{_esc(r["name"])}{at}</span>'
+                          f'<span><b>{_esc(f["line"])}</b><br>{_esc(f["sub"])}</span></div>'))
+    out = "".join(html for _, _, html in sorted(found))
+    return f'<div class=stile><div class=lbl>Unusual changes</div>{out}</div>' if out else ""
+
 LOSS_SHOWN = 4   # names per group in the summary before "N more"
 
 def _loss_html(rows, pair_views, multi_agent=False):
@@ -5508,7 +5633,7 @@ def _card(r, can_act, viewer=False, cid=""):
     idattr = f' id="{cid}"' if cid else ""
     return (f'<div class="card {card_cls}"{idattr} data-t="{n}"><div class="ch"><span class="cn">{title}{_tier_badge(r.get("tier"))}</span>'
             f'<span class="chr"><span class="cbusy" data-tip="action running"></span>'
-            f'<span class="cs">{cs_text}</span></span></div>{src_html}{sched_html}{mr_html}{scrub_html}{why_html}{_loss_line(r.get("loss"))}{drill_html}'
+            f'<span class="cs">{cs_text}</span></span></div>{src_html}{sched_html}{mr_html}{scrub_html}{why_html}{_churn_line(r.get("churn"))}{_loss_line(r.get("loss"))}{drill_html}'
             f'{_aide_html(r, can_act, viewer)}{_pool_errors_html(r, viewer)}{ack_html}{_acts(r, can_act, viewer)}{_removable_links_html(r, viewer)}'
             f'{hist_html}{log_html}{hide_html}</div>')
 
@@ -5619,6 +5744,7 @@ def _live_model(conn, viewer):
         "SELECT name FROM agents WHERE can_execute=1").fetchall()}
     _annotate_drills(conn, rows, viewer)   # before pairing: a pair card shares these row dicts
     _annotate_loss(conn, rows)
+    _annotate_churn(rows)
     pair_views, paired_keys = pairing(conn, rows)
     rows = [r for r in rows if (r["agent"], r["name"]) not in paired_keys]  # halves render as one pair card
     multi_agent = len({r.get("agent") for r in rows}) > 1
@@ -5732,7 +5858,7 @@ def cards_fragment(request: Request):
             for p in panes]})
     return {"tabs": out, "attention": _attention_html(_attention(rows, pair_views, agent_order),
                                                       len(agent_order) > 1),
-            "loss": _loss_html(rows, pair_views, len(agent_order) > 1)}
+            "loss": _churn_html(rows, pair_views, len(agent_order) > 1) + _loss_html(rows, pair_views, len(agent_order) > 1)}
 
 def _hidden_pane_html(retired):
     """The Hidden pane (retired targets, each restorable). ALWAYS returns the wrapper (starts `hidden`,
@@ -5893,7 +6019,7 @@ def index(request: Request):
       <span class=tag id=heattag>{h['targets']} targets · {c.get('OK',0)} ok · {c.get('WARN',0)} warn · {c.get('CRIT',0)} crit · as of {ts}</span></div>
     <div class=heat><div class=heatspan>Last 14 days &nbsp;·&nbsp; {heat_span}</div>
       <table>{heat_rows}</table></div></div></div>
-  <div id=hero-tiles class=herox>{steel_tiles}<div id=loss>{_loss_html(rows, pair_views, len(agent_order) > 1)}</div></div>
+  <div id=hero-tiles class=herox>{steel_tiles}<div id=loss>{_churn_html(rows, pair_views, len(agent_order) > 1)}{_loss_html(rows, pair_views, len(agent_order) > 1)}</div></div>
   <div class=split>
     <div class=rail>
       <div class=gauge-wrap><canvas id=gauge width=300 height=300></canvas>

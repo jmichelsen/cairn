@@ -357,6 +357,26 @@ the source), the copy another agent holds, or a removable drive's last sync. A c
 doesn't count, and one that failed its restore drill, or leaves folders out, counts only when there is no
 better one. Borg and other backup jobs aren't counted.
 
+## Quiet-change alarm
+
+Ransomware, a bad script or a mass delete looks healthy to a backup: the snapshots are fresh, and replication
+carries the damage off-site on schedule. Cairn can warn when a ZFS dataset changes far more, or far less, than
+it usually does. It is **off by default**; set `CAIRN_CHURN_ALARM=on` in `config/cairn.env` and restart the API.
+
+Once an hour it compares each dataset's last day with its own previous 28 days (it needs at least 7), from
+the sizes agents already report:
+
+- **Far more changed**: at least 10 times the usual day and 3 times a busy one, and a large part of the
+  dataset (20%, or 5% when that is over 10 GB). Files rewritten in place count, as long as a snapshot holds
+  the old version.
+- **Far more deleted**: at least 20% of the live data gone within a day, by the same comparison.
+- **Gone quiet**: a dataset that is written to every day, and hasn't been for two.
+
+Changes under 100 MB never count. A finding is a WARN alert, pushed to Gotify as well unless the dataset has
+only gone quiet, and a line on the card and under the summary tiles for three days. It does not change the
+card's severity: it is a guess from sizes, and a big import looks the same. Received copies are not judged;
+their source is. `GET /api/v1/backup/churn` shows what it sees now, also while it is off.
+
 ## Using the dashboard
 
 - **Cards** are grouped per agent (the agent tiles double as tabs). Click a severity count in the
@@ -644,6 +664,7 @@ phase1/   api.py                control plane: report ingest, intent routing, vi
           collector.py          target adapters + action command builders
           sanoid_parser.py      freshness thresholds from sanoid.conf
           drill.py              restore drill: read files back from a copy and compare
+          churn.py              quiet-change alarm: is a dataset changing far more or less than usual
           schema.sql            SQLite schema
           cairn-token.py  cairn-user.py   token and account admin
           zfs-perms.py          works out and grants the ZFS delegations a host needs
