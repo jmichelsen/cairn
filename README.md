@@ -372,6 +372,22 @@ disks before the capacity warning (85%) fires.
 
 It is a guess: it sends no alert and changes no card's severity. Removable drives are left out.
 
+## The way-back sheet
+
+For the day the person who runs this can't be asked. **way-back sheet** at the top of the dashboard (`/way-back`,
+admins only) is a page to print and keep with the house papers: every dataset, where each copy lives, how old it
+is, and the commands that bring it back, best copy first. It is made from the latest reports, so print a new one
+after a change.
+
+- **No keys or passwords are on it.** It names each one that is needed and leaves a line to write down where it is
+  kept. A password inside a repo address is printed as `PASSWORD`. Who to call is a line to fill in too.
+- **The commands never overwrite.** Each restores to a new place: `tank/photos` comes back as
+  `tank/photos-restored`, a borg, restic or rclone backup in `~/restored/`.
+- It covers ZFS replicas, copies another agent holds, linked folders on removable drives, and borg, restic and
+  rclone. Datasets with no copy elsewhere, jobs Cairn only sees running (backupninja) and hidden targets are
+  listed by name at the end.
+- Cairn builds the commands from names and has not run them. Try one on something small while nothing is wrong.
+
 ## Quiet-change alarm
 
 Ransomware, a bad script or a mass delete looks healthy to a backup: the snapshots are fresh, and replication
@@ -681,6 +697,7 @@ phase1/   api.py                control plane: report ingest, intent routing, vi
           drill.py              restore drill: read files back from a copy and compare
           churn.py              quiet-change alarm: is a dataset changing far more or less than usual
           runway.py             how many days until a pool is full
+          wayback.py            the way-back sheet: a printable page that says how to restore
           schema.sql            SQLite schema
           cairn-token.py  cairn-user.py   token and account admin
           zfs-perms.py          works out and grants the ZFS delegations a host needs

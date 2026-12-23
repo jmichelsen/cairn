@@ -34,6 +34,7 @@ import applog.asgi
 import activity
 import churn                # quiet-change alarm: is a dataset changing far more or less than usual
 import runway               # how many days until a pool is full
+import wayback              # the way-back sheet: a printable page that says how to restore
 DAY = 86400
 
 from contextlib import asynccontextmanager
@@ -62,6 +63,7 @@ AGENT_PATHS = ("/api/v1/backup/report", "/api/v1/backup/intents",
                "/api/v1/backup/agent/")  # agent-only: report, intents/{id}/result, recovery walk push/due
 ADMIN_ONLY_PATHS = ("/api/v1/backup/tokens", "/api/v1/backup/pair", "/pair",
                     "/api/v1/backup/log", "/log",   # the debug log shows every account's actions
+                    "/way-back",   # hosts, drive folders and restore commands
                     "/api/v1/backup/recovery-manifest")   # deleted-file and version lists: file names
 EVENT_PATHS = ("/api/v1/backup/events",)   # crash reports and failed requests: any signed-in client  # sensitive even on GET - never for a viewer
 # A dedicated, single-purpose secret CI uses to push pipeline status to /api/v1/ci/status. Scoped to
@@ -5386,14 +5388,13 @@ def _in_words(s):
                else (s // DAY, "day"))
     return f"{n} {unit}" + ("s" if n != 1 else "")
 
-def _annotate_loss(conn, rows):
-    """r["loss"]: what this dataset would lose if the pool it lives on died now, i.e. the age of the
-    newest copy that is somewhere else. Read from what agents already report, plus the time since they
-    did. Copies counted: a replica on another pool (its newest snapshot shared with the source), the
-    one another agent holds, and a confirmed removable drive's last sync. A copy on the same pool dies
-    with it. state: age (`age_s`), all (no such copy), unknown (there is one, of unknown age). Pools,
-    received copies and children covered by a parent's copy get no line."""
-    now = int(time.time()); summ = _drill_summary(conn)
+def _dataset_copies(conn, rows, now):
+    """{(agent, source): {"rows": its rows, "copies": [...]}} for each dataset agents report, for "what would
+    I lose" and the way-back sheet. A copy: kind (replica: this agent can reach it; held: another agent has
+    it; drive: a confirmed removable link that was synced), `where` in words, `age` in seconds now (None: not
+    known), `key` (its name in the drills), failed / proven_ts (its drill), partial (folders left out),
+    same_pool (dies with the source), and the rows behind it. Pools and received copies are left out."""
+    summ = _drill_summary(conn)
     by = {(r.get("agent") or "", r["name"]): r for r in rows}
     held = {(p["r_agent"], p["r_name"]): by.get((p["l_agent"], p["l_name"])) for p in _pair_rows(conn)}
     dests = {r["dest"] for r in rows if r["type"] == "zfs-repl" and r.get("dest")}
@@ -5402,7 +5403,7 @@ def _annotate_loss(conn, rows):
         ts = max(L["last_backup_ts"] or 0, L["verify_ts"] or 0)
         if ts:                                               # linked but never synced: not a copy yet
             links.setdefault((L["agent"] or "", L["dataset"]), []).append((L, ts))
-    groups = {}
+    out = {}
     for r in rows:
         src = r.get("source") or ""
         if r["type"] == "zfs-repl" and src:
@@ -5413,35 +5414,47 @@ def _annotate_loss(conn, rows):
                 continue
         else:
             continue
-        groups.setdefault((r.get("agent") or "", src), []).append(r)
-    found = {}
-    for (ag, src), group in groups.items():
-        pool = src.split("/")[0]; copies = []; vague = []
-        failed = summ.get((ag, src), {"failed": {}})["failed"]
-        for r in group:
-            if r["type"] == "zfs-repl":
-                far = held.get((ag, r["name"])); dest = r.get("dest") or ""
-                where = f'{dest} on {far["agent"]}' if far else dest
+        out.setdefault((r.get("agent") or "", src), {"rows": [], "copies": []})["rows"].append(r)
+    for (ag, src), g in out.items():
+        drills = summ.get((ag, src), {"failed": {}, "passes": {}})
+        def add(key, **c):
+            g["copies"].append(dict(c, key=key, failed=key in drills["failed"],
+                                    proven_ts=(drills["passes"].get(key) or {}).get("ts")))
+        for r in g["rows"]:
+            dest = r.get("dest") or ""
+            if r["type"] == "zfs-repl" and dest:
+                far = held.get((ag, r["name"]))
                 age, seen = ((far.get("snap_age_src_s"), far["ts"]) if far else (r.get("repl_lag_s"), r["ts"]))
-                if not dest or (not far and dest.split("/")[0] == pool and r.get("location") != "offsite"):
-                    continue
-                if age is None:
-                    vague.append(where)
-                else:
-                    copies.append((dest in failed, False, max(0, age + now - seen), where))
+                add(dest, kind="held" if far else "replica", row=r, far=far, partial=[],
+                    where=f'{dest} on {far["agent"]}' if far else dest,
+                    age=None if age is None else max(0, age + now - seen),
+                    same_pool=not far and dest.split("/")[0] == src.split("/")[0] and r.get("location") != "offsite")
             for L, ts in links.get((ag, r["name"]), []):
                 try:
-                    partial = bool(json.loads(L.get("excludes") or "[]"))
+                    partial = json.loads(L.get("excludes") or "[]")
                 except (ValueError, TypeError):
-                    partial = False
-                copies.append((f"removable:{L['removable']}" in failed, partial, max(0, now - ts),
-                               f"the drive {L['removable']}"))
-        found[(ag, src)] = (pool, copies, vague)
+                    partial = []
+                add(f"removable:{L['removable']}", kind="drive", row=r, link=L, drive=by.get((ag, L["removable"])),
+                    partial=partial, where=f"the drive {L['removable']}", age=max(0, now - ts), same_pool=False)
+    return out
+
+def _annotate_loss(conn, rows):
+    """r["loss"]: what this dataset would lose if the pool it lives on died now, i.e. the age of the
+    newest copy that is somewhere else (_dataset_copies). Read from what agents already report, plus the
+    time since they did. A copy on the same pool dies with it. state: age (`age_s`), all (no such copy),
+    unknown (there is one, of unknown age). Pools, received copies and children covered by a parent's copy
+    get no line."""
+    groups = _dataset_copies(conn, rows, int(time.time())); found = {}
+    for (ag, src), g in groups.items():
+        away = [c for c in g["copies"] if not c["same_pool"]]
+        found[(ag, src)] = (src.split("/")[0],
+                            [(c["failed"], bool(c["partial"]), c["age"], c["where"]) for c in away if c["age"] is not None],
+                            [c["where"] for c in away if c["age"] is None])
     def related(ag, src):
         return any(a == ag and (c or v) and (src.startswith(o + "/") or o.startswith(src + "/"))
                    for (a, o), (_, c, v) in found.items())
-    for (ag, src), group in groups.items():
-        pool, copies, vague = found[(ag, src)]
+    for (ag, src), g in groups.items():
+        group = g["rows"]; pool, copies, vague = found[(ag, src)]
         v = {"pool": pool, "dataset": src, "state": "all", "age_s": None}
         if copies:                       # a copy that failed its drill, or leaves folders out, only when no better one exists
             bad, partial, age, where = min(copies)
@@ -5465,6 +5478,121 @@ def _loss_line(v):
     if not v:
         return ""
     return f'<div class="loss {v["state"]}"><b>{_esc(v["line"])}</b><small>{_esc(v["sub"])}</small></div>'
+
+def _way_back_model(conn, now=None):
+    """What the way-back sheet (wayback.page) prints, from the latest reports. No secrets are stored here to
+    begin with; an address that carries one is blanked when it is printed."""
+    now = now or int(time.time())
+    rows = latest_status(conn)
+    host = {a["name"]: a["hostname"] for a in conn.execute("SELECT name, hostname FROM agents").fetchall()}
+    detail = lambda r: json.loads((r or {}).get("detail_json") or "{}")
+    groups = _dataset_copies(conn, rows, now)
+    datasets, repos, bare, keys, send = [], [], [], [], {}
+    def folder(link, drive):
+        return os.path.join(detail(drive).get("mount") or "/path/to/the/drive", (link["dest_subpath"] or "").strip("/"))
+    def drive_how(link, drive):
+        mount = detail(drive).get("mount")
+        return (f"Plain files, in the folder {link['dest_subpath']}: any computer that can read the drive opens them. "
+                + (f"On this machine it belongs at {mount} (if it's empty there: sudo mount {mount})."
+                   if mount else "Put the place where it is mounted in the command."))
+    best = lambda c: (c["failed"], c["age"] is None, bool(c["partial"]), c["same_pool"], c["age"] or 0, c["where"])
+    for (ag, src), g in groups.items():
+        r0 = min(g["rows"], key=lambda r: (r["type"] != "zfs-repl", r.get("tier") != "A", r["name"]))
+        locked = lambda r: bool(r and (r.get("encrypted") or r.get("key_status") in ("available", "unavailable")))
+        copies = []
+        for c in sorted(g["copies"], key=best):
+            c = dict(c)
+            if c["kind"] == "drive":
+                c.update(how=drive_how(c["link"], c["drive"]),
+                         commands=wayback.drive_commands(src, folder(c["link"], c["drive"])))
+            else:
+                r, far = c["row"], c["far"]; d = detail(r)
+                # its age is known only when this agent can read it; otherwise it may be on another machine
+                there = far["agent"] if far else d.get("dst_on_agent")
+                away = there or (c["age"] is None and "not on this host" in (r.get("last_error") or ""))
+                name = (host.get(there) or there) if there else "THAT-MACHINE" if away else None
+                c["enc"] = locked(r) or locked(far) or any(locked(x) for x in g["rows"])
+                if away:
+                    pool = r["dest"].split("/")[0]
+                    if there and not far:
+                        c["where"] += f" on {there}"
+                    if there in host:
+                        send.setdefault(there, set()).add(pool)
+                        c["how"] = f"First do what it says at {there} under The machines."
+                    else:
+                        c["how"] = ("It is on a machine that Cairn doesn't hear from. " + (
+                            "" if there else "Put that machine's name in the command. ")
+                            + f"First log in there once and run: {wayback.allow_command(pool)}")
+                c["commands"] = wayback.replica_commands(src, r["dest"], c["enc"], name)
+            copies.append(c)
+        if not copies:
+            rel = [s for (a, s), o in groups.items() if a == ag and o["copies"]
+                   and (src.startswith(s + "/") or s.startswith(src + "/"))]
+            bare.append({"agent": ag, "source": src, "see": ", ".join(sorted(rel))})
+            continue
+        enc = any(c.get("enc") for c in copies)
+        if enc:
+            keys.append(f"The key or passphrase of {src}" + (f" on {ag}" if ag and len(host) > 1 else ""))
+        datasets.append({"name": r0["name"], "source": src, "agent": ag, "tier": r0.get("tier"), "enc": enc,
+                         "size": max((r.get("logical_size") or 0 for r in g["rows"]), default=0), "copies": copies})
+    zfs_keys = len(keys)
+    paired = {(p["l_agent"], p["l_name"]) for p in _pair_rows(conn)}
+    dests = {r["dest"] for r in rows if r["type"] == "zfs-repl" and r.get("dest")}
+    links = _links_for(conn, confirmed_only=True)
+    by = {(r.get("agent") or "", r["name"]): r for r in rows}
+    for r in rows:
+        ag = r.get("agent") or ""; d = detail(r); ts = r.get("last_run_ts")
+        src = wayback.redact(r.get("source") or "")
+        if src != (r.get("source") or "") and r["type"] in ("borg-repo", "restic", "rclone"):
+            keys.append(f"The password in the address of {r['name']} (the command says PASSWORD in its place)")
+        c = {"where": src, "age": max(0, now - ts) if ts else None}
+        if r["type"] == "zfs-local" and d.get("source_agent") and (ag, r["name"]) not in paired and src not in dests:
+            # a pulled copy whose sending half isn't reported: name it, it may be all there is
+            c.update(age=None if r.get("snap_age_src_s") is None else max(0, r["snap_age_src_s"] + now - r["ts"]),
+                     how=f"A copy of a dataset from {d['source_agent']}, which doesn't report the original.",
+                     commands=wayback.replica_commands(src, src, r.get("key_status") in ("available", "unavailable")))
+            if r.get("key_status") in ("available", "unavailable"):
+                keys.append(f"The key or passphrase of {src}" + (f" on {ag}" if ag else "")); zfs_keys += 1
+            repos.append({"name": r["name"], "agent": ag, "copies": [c]})
+        elif r["type"] in ("borg-repo", "restic", "rclone") and src:
+            c["commands"] = wayback.repo_commands(r["type"], r["name"], src)
+            mode = d.get("encryption")
+            if r["type"] == "borg-repo" and mode != "none":
+                keys.append(f"The borg passphrase of {r['name']}" + ("" if mode else ", if it has one")
+                            + (", and its key file" if "keyfile" in (mode or "") else ""))
+            elif r["type"] != "borg-repo":
+                keys.append(f"The restic password of {r['name']}" if r["type"] == "restic"
+                            else f"rclone's settings file, rclone.conf (for {r['name']})")
+            copies = [c]
+            for L in links:
+                lts = max(L["last_backup_ts"] or 0, L["verify_ts"] or 0)
+                if (L["agent"] or "", L["dataset"]) == (ag, r["name"]) and lts and r["type"] != "rclone":
+                    drive = by.get((ag, L["removable"]))
+                    copies.append({"where": f"the drive {L['removable']}", "age": max(0, now - lts),
+                                   "how": f"The same, from the folder {L['dest_subpath']} on the drive.",
+                                   "commands": wayback.repo_commands(r["type"], r["name"], folder(L, drive))})
+            repos.append({"name": r["name"], "agent": ag, "copies": copies})
+        elif r["type"] == "removable" and ts and not any(
+                (L["agent"] or "", L["removable"]) == (ag, r["name"]) for L in links):
+            mount = d.get("mount") or "/path/to/the/drive"      # one folder, set in the agent's targets.yaml
+            c.update(where=f"the drive {r['name']}", commands=[f"ls -la {wayback.q(mount)}"],
+                     how=f"Plain files{f', copied from {src}' if src else ''}: any computer that can read the drive "
+                         "opens them. Copy out what you need.")
+            repos.append({"name": r["name"], "agent": ag, "copies": [c]})
+    datasets.sort(key=lambda s: (s["tier"] != "A", s["name"], s["agent"]))
+    return {"now": now, "datasets": datasets, "repos": repos, "keys": keys, "zfs_keys": zfs_keys,
+            "bare": sorted(bare, key=lambda b: (b["agent"], b["source"])),
+            "jobs": sorted({r["name"] for r in rows if r["type"] == "backupninja-handler"}),
+            "hidden": sorted({r["name"] for r in _retired_rows(conn)}),
+            "machines": [{"name": a["name"], "host": a["hostname"], "seen": a["last_report_ts"],
+                          "send_pools": sorted(send.get(a["name"], ()))} for a in conn.execute(
+                              "SELECT name, hostname, last_report_ts FROM agents ORDER BY name").fetchall()]}
+
+@app.get("/way-back", response_class=HTMLResponse)
+def way_back():
+    """The way-back sheet: how to restore everything, on paper. (auth: admin)"""
+    with db() as conn:
+        return wayback.page(_way_back_model(conn))
 
 def _annotate_churn(rows):
     """r["churn"]: the quiet-change finding for this row's dataset. Nothing while the alarm is off."""
@@ -6105,7 +6233,7 @@ def index(request: Request):
       <button data-h=steel onclick="setHero('steel')">Summary</button>
       <button data-h=heat onclick="setHero('heat')">14-day fleet</button></div>
     {ro_badge}{dry_html}
-    {'' if viewer else '<a class=signout href=/log>log</a> <a class=signout href=/pair>pair phone</a>'}
+    {'' if viewer else '<a class=signout href=/way-back data-tip="a page to print: how to restore everything">way-back sheet</a> <a class=signout href=/log>log</a> <a class=signout href=/pair>pair phone</a>'}
     <a class=signout href=# onclick="lo.submit();return false">sign out</a></div>
   {warm_banner}{cfg_banner}{recon_banner}
   <div id=hero-steel class=herox>{steel_hero}</div>
