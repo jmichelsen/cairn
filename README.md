@@ -357,6 +357,21 @@ the source), the copy another agent holds, or a removable drive's last sync. A c
 doesn't count, and one that failed its restore drill, or leaves folders out, counts only when there is no
 better one. Borg and other backup jobs aren't counted.
 
+## When is each pool full?
+
+Each pool's card, and a list under the summary tiles, says when it runs out of space: **tank is full in about
+70 days**. It is a straight line through the used percentage of the last 90 days, so there is time to order
+disks before the capacity warning (85%) fires.
+
+- It needs 14 days of history, with readings on at least 10 of them, and says so until then. A drop of 10
+  points or more (a clean-up, bigger disks) starts the count over.
+- A pool that moved less than 2 points is "hardly filling up": ZFS reports whole percents, so a date from
+  less would be rounding. After 3 days without a reading there is no date either.
+- One big import tilts the line for as long as it is in the 90 days. The line shows what it is based on
+  ("58% used 90 days ago, 71% now"), so you can judge that.
+
+It is a guess: it sends no alert and changes no card's severity. Removable drives are left out.
+
 ## Quiet-change alarm
 
 Ransomware, a bad script or a mass delete looks healthy to a backup: the snapshots are fresh, and replication
@@ -665,6 +680,7 @@ phase1/   api.py                control plane: report ingest, intent routing, vi
           sanoid_parser.py      freshness thresholds from sanoid.conf
           drill.py              restore drill: read files back from a copy and compare
           churn.py              quiet-change alarm: is a dataset changing far more or less than usual
+          runway.py             how many days until a pool is full
           schema.sql            SQLite schema
           cairn-token.py  cairn-user.py   token and account admin
           zfs-perms.py          works out and grants the ZFS delegations a host needs
