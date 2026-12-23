@@ -33,6 +33,7 @@ import applog               # the debug log (vendored; activity.py holds cairn's
 import applog.asgi
 import activity
 import churn                # quiet-change alarm: is a dataset changing far more or less than usual
+import runway               # how many days until a pool is full
 DAY = 86400
 
 from contextlib import asynccontextmanager
@@ -5517,6 +5518,82 @@ def _loss_html(rows, pair_views, multi_agent=False):
         out += f'<div class=lossrow><span class=lossp>{_esc(pool)}{at}</span><span>{"<br>".join(parts)}</span></div>'
     return f'<div class=stile><div class=lbl>What you would lose if a pool died now</div>{out}</div>' if out else ""
 
+RUNWAY_STALE_S = 3 * DAY   # no reading for this long and no date is given
+
+def _annotate_runway(conn, rows):
+    """r["runway"] on each pool's own card: when it is full at the rate of the last 90 days. Removable drives
+    get none, since a full one is expected."""
+    now = int(time.time()); pool_of = lambda ds: (ds or "").split("/")[0]
+    # pools something replicates into: a local replica's, and the one another agent holds
+    pairs = _pair_rows(conn); away = {(p["r_agent"], p["r_name"]) for p in pairs}
+    fed = {(r.get("agent") or "", pool_of(r["dest"])) for r in rows if r["type"] == "zfs-repl" and r.get("dest")
+           and (r.get("agent") or "", r["name"]) not in away}
+    fed |= {(p["l_agent"], pool_of(p["ds"])) for p in pairs}
+    for r in rows:
+        if r["type"] != "zfs-local" or r.get("pool_cap_pct") is None:
+            continue
+        days = [(d, p) for d, p in conn.execute(
+            "SELECT ts/86400 d, AVG(pool_cap_pct) FROM status WHERE target_id=? AND ts BETWEEN ? AND ? "
+            "AND typeof(pool_cap_pct) IN ('integer','real') AND pool_cap_pct BETWEEN 0 AND 100 "
+            "GROUP BY d ORDER BY d", (r["target_id"], (now // DAY - runway.KEEP_DAYS) * DAY, now)).fetchall()]
+        v = runway.check(days)
+        if not v:
+            continue
+        pool = pool_of(r.get("source")) or r["name"]
+        r["runway"] = dict(_runway_words(v, pool, r["ts"], now, (r.get("agent") or "", pool) in fed), pool=pool)
+
+def _runway_words(v, pool, seen, now, fed=False):
+    """state, days (left from now, or None), line and sub of a pool's runway."""
+    days_ = lambda n: f"{n} day" + ("s" if n != 1 else "")
+    moved = f"{v['first']:.0f}% used {days_(v['span'])} ago, {v['last']:.0f}% now"
+    out = {"state": v["state"], "days": None}
+    if now - seen > RUNWAY_STALE_S:
+        return dict(out, state="stale", line=f"Can't say when {pool} is full",
+                    sub=f"no reading for {days_((now - seen) // DAY)}; it was {v['last']:.0f}% used then")
+    if v["state"] == "full":
+        return dict(out, days=0, line=f"{pool} is full", sub="replication into it stops" if fed else "")
+    if v["state"] == "short":
+        why = (f"space was freed or added {days_(v['span'])} ago, so the count starts over" if v["restarted"]
+               else f"{days_(v['span'])} of history so far")
+        return dict(out, line=f"Too early to say when {pool} is full",
+                    sub=f"{why}; it needs {runway.MIN_SPAN} days with readings on at least {runway.MIN_DAYS}")
+    if v["state"] == "steady":
+        return dict(out, line=f"{pool} is hardly filling up", sub=moved)
+    if v["state"] == "shrinking":
+        return dict(out, line=f"{pool} is getting emptier", sub=moved)
+    left = max(0, v["days_left"] - (now - seen) / DAY)
+    if left > 365:
+        return dict(out, days=round(left), line=f"{pool} is full in more than a year", sub=moved)
+    n = round(left) if left < 30 else 5 * round(left / 5)       # a guess: no false precision far out
+    when = time.strftime("%d %b %Y", time.localtime(now + left * DAY)).lstrip("0")
+    return dict(out, days=round(left),
+                line=f"{pool} is full in about {days_(n)}" if n else f"{pool} is full within a day",
+                sub=f"around {when}, if it keeps filling like this: {moved}"
+                    + (". Replication into it stops then" if fed else ""))
+
+def _runway_line(v):
+    """The pool card's line, with the look of the "what would I lose" one."""
+    if not v:
+        return ""
+    return f'<div class="loss runway"><b>{_esc(v["line"])}</b><small>{_esc(v["sub"])}</small></div>'
+
+def _runway_html(rows, pair_views, multi_agent=False):
+    """Every pool under the summary tiles, the first to fill up on top, those without a date last."""
+    found = {}
+    for r in [h for v in pair_views for h in (v["r"], v["l"])] + rows:
+        if r.get("runway"):
+            found.setdefault((r.get("agent") or "", r["runway"]["pool"]), r["runway"])
+    out = ""
+    for (ag, pool), v in sorted(found.items(), key=lambda i: (i[1]["days"] is None, i[1]["days"] or 0, i[0])):
+        at = f" on {_esc(ag)}" if multi_agent and ag else ""
+        out += (f'<div class=lossrow><span class=lossp>{_esc(pool)}{at}</span>'
+                f'<span><b>{_esc(v["line"])}</b><br>{_esc(v["sub"])}</span></div>')
+    return f'<div class=stile><div class=lbl>When each pool is full</div>{out}</div>' if out else ""
+
+def _summary_html(rows, pair_views, multi_agent=False):
+    """The panels under the summary tiles, for the page and its live refresh."""
+    return "".join(f(rows, pair_views, multi_agent) for f in (_churn_html, _runway_html, _loss_html))
+
 DRILL_CLS = {"proven": "ok", "stale": "warn", "failed": "crit", "never": "unk"}
 
 def _drill_html(v, viewer=False, label=None):
@@ -5636,7 +5713,7 @@ def _card(r, can_act, viewer=False, cid=""):
     idattr = f' id="{cid}"' if cid else ""
     return (f'<div class="card {card_cls}"{idattr} data-t="{n}"><div class="ch"><span class="cn">{title}{_tier_badge(r.get("tier"))}</span>'
             f'<span class="chr"><span class="cbusy" data-tip="action running"></span>'
-            f'<span class="cs">{cs_text}</span></span></div>{src_html}{sched_html}{mr_html}{scrub_html}{why_html}{_churn_line(r.get("churn"))}{_loss_line(r.get("loss"))}{drill_html}'
+            f'<span class="cs">{cs_text}</span></span></div>{src_html}{sched_html}{mr_html}{scrub_html}{why_html}{_churn_line(r.get("churn"))}{_runway_line(r.get("runway"))}{_loss_line(r.get("loss"))}{drill_html}'
             f'{_aide_html(r, can_act, viewer)}{_pool_errors_html(r, viewer)}{ack_html}{_acts(r, can_act, viewer)}{_removable_links_html(r, viewer)}'
             f'{hist_html}{log_html}{hide_html}</div>')
 
@@ -5763,6 +5840,7 @@ def _live_model(conn, viewer):
     _annotate_drills(conn, rows, viewer)   # before pairing: a pair card shares these row dicts
     _annotate_loss(conn, rows)
     _annotate_churn(rows)
+    _annotate_runway(conn, rows)
     pair_views, paired_keys = pairing(conn, rows)
     rows = [r for r in rows if (r["agent"], r["name"]) not in paired_keys]  # halves render as one pair card
     multi_agent = len({r.get("agent") for r in rows}) > 1
@@ -5860,7 +5938,7 @@ def cards_fragment(request: Request):
     a stable per-tab id, grouped by tab -> pane. The client swaps each card's outerHTML in place (and
     inserts/removes on appearance/disappearance), so every field on every card type stays current with
     zero per-card JS. `attention` is the "Needs attention" strip, `loss` the
-    "what you would lose" summary. Shape: {attention, loss, tabs:[{tab, panes:[{pid, container, cards:[{cid, html}]}]}]}."""
+    panels under the summary tiles. Shape: {attention, loss, tabs:[{tab, panes:[{pid, container, cards:[{cid, html}]}]}]}."""
     viewer = getattr(request.state, "role", "admin") == "viewer"
     with db() as conn:
         rows, pair_views, capable, agent_order = _live_model(conn, viewer)
@@ -5876,7 +5954,7 @@ def cards_fragment(request: Request):
             for p in panes]})
     return {"tabs": out, "attention": _attention_html(_attention(rows, pair_views, agent_order),
                                                       len(agent_order) > 1),
-            "loss": _churn_html(rows, pair_views, len(agent_order) > 1) + _loss_html(rows, pair_views, len(agent_order) > 1)}
+            "loss": _summary_html(rows, pair_views, len(agent_order) > 1)}
 
 def _hidden_pane_html(retired):
     """The Hidden pane (retired targets, each restorable). ALWAYS returns the wrapper (starts `hidden`,
@@ -6037,7 +6115,7 @@ def index(request: Request):
       <span class=tag id=heattag>{h['targets']} targets · {c.get('OK',0)} ok · {c.get('WARN',0)} warn · {c.get('CRIT',0)} crit · as of {ts}</span></div>
     <div class=heat><div class=heatspan>Last 14 days &nbsp;·&nbsp; {heat_span}</div>
       <table>{heat_rows}</table></div></div></div>
-  <div id=hero-tiles class=herox>{steel_tiles}<div id=loss>{_churn_html(rows, pair_views, len(agent_order) > 1)}{_loss_html(rows, pair_views, len(agent_order) > 1)}</div></div>
+  <div id=hero-tiles class=herox>{steel_tiles}<div id=loss>{_summary_html(rows, pair_views, len(agent_order) > 1)}</div></div>
   <div class=split>
     <div class=rail>
       <div class=gauge-wrap><canvas id=gauge width=300 height=300></canvas>
