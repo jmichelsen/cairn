@@ -734,7 +734,13 @@ ACK_TTL = int(os.environ.get("CAIRN_ACK_TTL", str(14 * DAY)))  # an acknowledgem
 def _reason(r):
     """Human reason for a status row: detail reasons, else last_error."""
     d = json.loads(r.get("detail_json") or "{}")
-    return ", ".join(d.get("reasons", [])) or (r.get("last_error") or "")
+    why = ", ".join(d.get("reasons", [])) or (r.get("last_error") or "")
+    return ", ".join(x for x in (r.get("drill_failed"), why) if x)
+
+def _ack_sev(r):
+    """The severity an ack is fingerprinted with. A failed drill already makes the row CRIT, so what the
+    agent itself reported is kept beside it: its own WARN turning CRIT must still break the ack."""
+    return f'{r["reported_severity"]}+drill' if r.get("drill_failed") else r["severity"]
 
 def _sig(sev, reason):
     """Ack fingerprint: severity + reason with each number reduced to its digit count, so tick-by-tick
@@ -772,12 +778,13 @@ def latest_status(conn):
       ON l.target_id=s.target_id AND l.mx=s.ts
     WHERE t.enabled=1
     ORDER BY t.name
-    """
+    """   # severity is the agent's, except where a copy failed its restore drill (_apply_failed_drills)
     rows = [dict(r) for r in conn.execute(q).fetchall()]
     now = int(time.time())
+    _apply_failed_drills(conn, rows, _drill_summary(conn))
     acks = {a["target"]: a for a in conn.execute("SELECT target,sig,ts FROM acks").fetchall()}
     for r in rows:
-        r["acked"] = _ack_for(acks, r.get("agent"), r["name"], r["severity"], _reason(r), now)
+        r["acked"] = _ack_for(acks, r.get("agent"), r["name"], _ack_sev(r), _reason(r), now)
     return rows
 
 
@@ -892,6 +899,9 @@ def health():
         pair_views, paired_keys = pairing(conn, rows)
     counts = {"CRIT": 0, "WARN": 0, "UNKNOWN": 0, "OK": 0}
     worst = "OK"; acked = 0
+    # an ack can't be set on half of a pair, so a failed copy inside one always counts
+    failed_drills = sum(1 for r in rows if r.get("drill_failed")
+                        and ((r["agent"], r["name"]) in paired_keys or not r.get("acked")))
     for r in rows:
         if (r["agent"], r["name"]) in paired_keys:   # a paired half is counted once, via its pair below
             continue
@@ -918,7 +928,8 @@ def health():
                 worst = a["severity"]
     return {"severity": worst, "counts": counts, "acked": acked,
             "targets": sum(1 for r in rows if (r["agent"], r["name"]) not in paired_keys) + len(pair_views),
-            "agents": len(astates), "stale_agents": stale_agents, "ts": now, "version": CAIRN_VERSION}
+            "agents": len(astates), "stale_agents": stale_agents, "failed_drills": failed_drills,
+            "ts": now, "version": CAIRN_VERSION}
 
 @app.get("/api/v1/backup/agents")
 def agents_view():
@@ -968,7 +979,7 @@ async def ack_target(request: Request):
             raise HTTPException(400, f"nothing to acknowledge - {target} is {r['severity']}")
         conn.execute("INSERT INTO acks(target,sig,ts,note) VALUES(?,?,?,?) "
                      "ON CONFLICT(target) DO UPDATE SET sig=excluded.sig,ts=excluded.ts,note=excluded.note",
-                     (_ack_key(r.get("agent"), target), _sig(r["severity"], _reason(r)), int(time.time()),
+                     (_ack_key(r.get("agent"), target), _sig(_ack_sev(r), _reason(r)), int(time.time()),
                       body.get("note")))
         conn.commit()
     return {"ok": True, "target": target, "agent": r.get("agent"), "acked": True}
@@ -1160,6 +1171,9 @@ def status(request: Request):
         r["detail"] = json.loads(r.get("detail_json") or "{}")
         if viewer:
             r["detail"] = _detail_for_viewer(r["detail"])
+        if r.get("drill_failed"):      # clients read the reason for a severity from here
+            r["detail"]["reasons"] = [r["drill_failed"], *r["detail"].get("reasons", [])]
+        if viewer or r.get("drill_failed"):
             r["detail_json"] = json.dumps(r["detail"])
     rows.sort(key=lambda r: SEV_ORDER.get(r["severity"], 9))
     return {"targets": rows}
@@ -1258,6 +1272,8 @@ def coverage_gap():
                     if r["type"] == "zfs-repl" and ((r.get("agent") or "", r["name"]) in offsite_keys)}
     gaps = []
     for r in rows:
+        # a failed restore drill is not a coverage gap: judge what the agent reported
+        r["severity"] = r.get("reported_severity") or r["severity"]
         d = json.loads(r.get("detail_json") or "{}")
         reasons = d.get("reasons", [])
         # "no snapshots" on a zfs-repl really means its REMOTE dest couldn't be read (e.g. iwolf moved
@@ -1770,6 +1786,7 @@ async def report(request: Request):
     with db() as conn:
         _note_host_conflict(conn, agent, hostname, now)
         acks = {a["target"]: a for a in conn.execute("SELECT target,sig,ts FROM acks").fetchall()}
+        drills = _drill_summary(conn, agent)
         conn.execute("""INSERT INTO agents(name,can_execute,last_report_ts,report_interval,agent_version,hostname)
             VALUES(?,?,?,?,?,?)
             ON CONFLICT(name) DO UPDATE SET can_execute=excluded.can_execute,
@@ -1814,6 +1831,11 @@ async def report(request: Request):
                 why = ", ".join(d.get("reasons", [])) or (s.get("last_error") or "")
                 if _ack_for(acks, agent, name, sev, why, now):
                     continue   # acknowledged: same condition stays quiet until it changes or the ack lapses
+                # acknowledged on the dashboard while a failed drill was part of the condition
+                row = dict(s, agent=agent, severity=sev)
+                _apply_failed_drills(conn, [row], drills)
+                if row.get("drill_failed") and _ack_for(acks, agent, name, _ack_sev(row), _reason(row), now):
+                    continue
                 hint = d.get("notify_hint") or {}
                 kw = {}
                 if hint.get("force_gotify"):
@@ -2365,7 +2387,8 @@ def _days_ago(days):
 
 def _drill_summary(conn, agent=None):
     """{(agent, dataset): {"copies": {copy: its newest row}, "passes": {copy: its newest pass},
-    "proven": the newest pass of any copy, or None}}."""
+    "failed": {copy: its newest mismatch, if it has not passed since}, "proven": the newest pass of any
+    copy, or None}}. A failure stands until that copy passes: unplugging the drive doesn't clear it."""
     q = "SELECT * FROM restore_drills" + (" WHERE agent=?" if agent else "") + " ORDER BY ts, id"
     out = {}
     for r in conn.execute(q, (agent,) if agent else ()).fetchall():
@@ -2374,22 +2397,50 @@ def _drill_summary(conn, agent=None):
             r["detail"] = json.loads(r.pop("detail_json") or "{}")
         except (ValueError, TypeError):
             r["detail"] = {}
-        s = out.setdefault((r["agent"], r["dataset"]), {"copies": {}, "passes": {}, "proven": None})
+        s = out.setdefault((r["agent"], r["dataset"]), {"copies": {}, "passes": {}, "failed": {}, "proven": None})
         s["copies"][r["copy"]] = r
         if r["status"] == "pass":
             s["proven"] = s["passes"][r["copy"]] = r
+            s["failed"].pop(r["copy"], None)
+        elif r["status"] == "mismatch":
+            s["failed"][r["copy"]] = r
     return out
 
+def _apply_failed_drills(conn, rows, summ):
+    """A copy that failed its restore drill makes the row for that copy CRIT, like the alert it sent:
+    the replication target that writes it, or the removable drive that holds it. Adds `drill_failed`
+    (the reason; no date or file names, so an ack on it holds) and `reported_severity`. A copy that is
+    unproven, or was last proven long ago, changes nothing here."""
+    if not any(s["failed"] for s in summ.values()):
+        return
+    links = {(L["agent"], L["removable"], L["dataset"]) for L in _links_for(conn, confirmed_only=True)}
+    for r in rows:
+        ag = r.get("agent") or ""; bad = []
+        if r.get("type") == "zfs-repl":
+            f = summ.get((ag, r.get("source")), {"failed": {}})["failed"].get(r.get("dest"))
+            if f:
+                bad.append((f, f"read back from {f['copy']} did not match"))
+        elif r.get("type") == "removable":
+            for (a, ds), s in sorted(summ.items()):
+                f = s["failed"].get(f"removable:{r['name']}")
+                if a == ag and f and (ag, r["name"], f["detail"].get("link")) in links:
+                    bad.append((f, f"of {ds} read back from this drive did not match"))
+        if bad:
+            r["reported_severity"] = r["severity"]; r["severity"] = "CRIT"
+            r["drill_failed"] = ", ".join(
+                f"restore drill failed: {len(f['detail'].get('bad') or [])} of "
+                f"{f['detail'].get('checked') or len(f['detail'].get('bad') or [])} files {what}" for f, what in bad)
+
 def _drill_view(summaries, now=None, viewer=False):
-    """What to say about one dataset's drills. state: failed (the newest drill of some copy did not
-    match), proven (a pass within DRILL_STALE_D), stale (a pass, but older), never. `line` is the
+    """What to say about one dataset's drills. state: failed (some copy did not match, and has not
+    passed since), proven (a pass within DRILL_STALE_D), stale (a pass, but older), never. `line` is the
     sentence for the card and the scorecard. A viewer gets counts, never file names (S6)."""
     now = now or int(time.time())
-    copies = {}; proven = None
+    copies = {}; proven = None; failed = []
     for s in summaries:
         if not s:
             continue
-        copies.update(s["copies"])
+        copies.update(s["copies"]); failed += s["failed"].values()
         if s["proven"] and (proven is None or s["proven"]["ts"] > proven["ts"]):
             proven = s["proven"]
     v = {"state": "never", "proven_ts": None, "days": None, "copy": None, "files": None, "bytes": None,
@@ -2402,7 +2453,6 @@ def _drill_view(summaries, now=None, viewer=False):
         v.update(proven_ts=proven["ts"], days=max(0, (now - proven["ts"]) // DAY), copy=proven["copy"],
                  files=proven["files"], bytes=proven["bytes"], snapshot=proven["detail"].get("snapshot"),
                  state="proven" if now - proven["ts"] <= DRILL_STALE_D * DAY else "stale")
-    failed = [c for c in copies.values() if c["status"] == "mismatch"]
     if failed:
         f = max(failed, key=lambda c: c["seen_ts"]); bad = f["detail"].get("bad") or []
         v["state"] = "failed"
@@ -3243,6 +3293,12 @@ button.scrubbtn[disabled]{opacity:.6;cursor:progress}
 .card .drill.ok .drl i{background:var(--ok)} .card .drill.warn .drl i{background:var(--warn)}
 .card .drill.crit .drl i{background:var(--crit)} .card .drill.crit .drl{color:var(--crit)}
 .card .drill small{display:block;margin:3px 0 0 15px;color:var(--mut);font-size:11px}
+.card .loss{margin-top:11px;font-size:12px;line-height:1.4;overflow-wrap:anywhere}
+.card .loss b{color:var(--ink);font-weight:600}
+.card .loss small{display:block;margin-top:3px;color:var(--mut);font-size:12px}
+#loss{padding:16px 26px} #loss:empty{display:none}
+.lossrow{display:grid;grid-template-columns:minmax(90px,auto) 1fr;gap:4px 16px;margin-top:10px;font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.lossrow .lossp{color:var(--mut)}
 .card .drillnote{margin:4px 0 0 15px;color:var(--mut);font-size:11px;line-height:1.4}
 .cact{display:flex;gap:6px;margin-top:13px;flex-wrap:wrap}
 .cact button{appearance:none;font:600 11.5px/1 "Red Hat Text";border:1px solid var(--line);
@@ -3579,7 +3635,7 @@ button.scrubbtn[disabled]{opacity:.6;cursor:progress}
   .smartcard .skpi span,.smprobe,.strhead,.strlbl,.strok,.smt,.smt th,.actrow .as,.actrow .acar,
   .actrow .aout,.legend h3,.paneh .pt,.paneh .pchev,.paneh .pcount,.robadge,.verold,.verbtn,.cfoot,
   .stile .lbl,.leg .legmark,.leg .legval{font-size:12px}
-  .card .why,.card .drill{font-size:14px}
+  .card .why,.card .drill,.card .loss{font-size:14px} .lossrow{grid-template-columns:1fr;font-size:14px}
   .jrow{grid-template-columns:84px 1fr}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
@@ -4083,6 +4139,7 @@ async function refreshCards(auto){
   // re-open the panel via _snap/_restoreCard so the updated fit shows.
   var j; try{ j=await (await fetch('/api/v1/backup/cards')).json(); }catch(e){ return; }
   setAttention(j.attention||'');
+  var lo=document.getElementById('loss'); if(lo) lo.innerHTML=j.loss||'';
   var seen={};
   (j.tabs||[]).forEach(function(tab){ (tab.panes||[]).forEach(function(p){
     var cont=document.getElementById(p.container);
@@ -4234,7 +4291,8 @@ async function refreshHeader(){
   var sv=document.getElementById('sumverd');
   if(sv){ sv.className='sumverd '+vcls;
     var e1=sv.querySelector('.vt'); if(e1) e1.textContent=vt;
-    var e2=sv.querySelector('.vs'); if(e2) e2.textContent=(c.WARN||0)+' warning(s) · '+(c.CRIT||0)+' critical · '+(j.targets||0)+' targets';
+    var e2=sv.querySelector('.vs'); if(e2) e2.textContent=(c.WARN||0)+' warning(s) · '+(c.CRIT||0)+' critical · '+(j.targets||0)+' targets'
+      +(j.failed_drills?' · '+j.failed_drills+' failed restore drill'+(j.failed_drills===1?'':'s'):'');
   }
   var hv=document.getElementById('heatverd'); if(hv){ hv.className='verd '+vcls; hv.textContent=vt; }
   var ht=document.getElementById('heattag'); if(ht) ht.textContent=(j.targets||0)+' targets · '+(c.OK||0)+' ok · '+(c.WARN||0)+' warn · '+(c.CRIT||0)+' crit';
@@ -4946,7 +5004,7 @@ def _pair_card(v, capable=frozenset(), viewer=False, cid=""):
             f'<span class=cs>{_esc(v["severity"])}</span></span></div>'
             f'{subtitle_html}'
             f'<div class=phalves>{half(R, "source")}{half(L, "off-site copy")}{legs_html}</div>'
-            f'{drill_html}{act_html}</div>')
+            f'{_loss_line(R.get("loss"))}{drill_html}{act_html}</div>')
 
 def _removable_links_html(r, viewer=False):
     """Dataset<->drive links on a removable card: confirmed links (dataset -> subpath + last backup)
@@ -5217,10 +5275,119 @@ def _annotate_drills(conn, rows, viewer=False):
             views = []
             for (a, ds), s in sorted(summ.items()):
                 if a == ag and mine in s["copies"]:
-                    one = {"copies": {mine: s["copies"][mine]}, "proven": s["passes"].get(mine)}
+                    one = {"copies": {mine: s["copies"][mine]}, "proven": s["passes"].get(mine),
+                           "failed": {k: f for k, f in s["failed"].items() if k == mine}}
                     views.append(dict(_drill_view([one], now, viewer), dataset=ds))
             if views:
                 r["drill_copies"] = views
+
+def _in_words(s):
+    n, unit = ((max(1, s // 60), "minute") if s < 5400 else (s // 3600, "hour") if s < 172800
+               else (s // DAY, "day"))
+    return f"{n} {unit}" + ("s" if n != 1 else "")
+
+def _annotate_loss(conn, rows):
+    """r["loss"]: what this dataset would lose if the pool it lives on died now, i.e. the age of the
+    newest copy that is somewhere else. Read from what agents already report, plus the time since they
+    did. Copies counted: a replica on another pool (its newest snapshot shared with the source), the
+    one another agent holds, and a confirmed removable drive's last sync. A copy on the same pool dies
+    with it. state: age (`age_s`), all (no such copy), unknown (there is one, of unknown age). Pools,
+    received copies and children covered by a parent's copy get no line."""
+    now = int(time.time()); summ = _drill_summary(conn)
+    by = {(r.get("agent") or "", r["name"]): r for r in rows}
+    held = {(p["r_agent"], p["r_name"]): by.get((p["l_agent"], p["l_name"])) for p in _pair_rows(conn)}
+    dests = {r["dest"] for r in rows if r["type"] == "zfs-repl" and r.get("dest")}
+    links = {}
+    for L in _links_for(conn, confirmed_only=True):
+        ts = max(L["last_backup_ts"] or 0, L["verify_ts"] or 0)
+        if ts:                                               # linked but never synced: not a copy yet
+            links.setdefault((L["agent"] or "", L["dataset"]), []).append((L, ts))
+    groups = {}
+    for r in rows:
+        src = r.get("source") or ""
+        if r["type"] == "zfs-repl" and src:
+            pass
+        elif r["type"] == "zfs-local" and "/" in src:
+            d = json.loads(r.get("detail_json") or "{}")
+            if d.get("pool_only") or d.get("source_agent") or src in dests:
+                continue
+        else:
+            continue
+        groups.setdefault((r.get("agent") or "", src), []).append(r)
+    found = {}
+    for (ag, src), group in groups.items():
+        pool = src.split("/")[0]; copies = []; vague = []
+        failed = summ.get((ag, src), {"failed": {}})["failed"]
+        for r in group:
+            if r["type"] == "zfs-repl":
+                far = held.get((ag, r["name"])); dest = r.get("dest") or ""
+                where = f'{dest} on {far["agent"]}' if far else dest
+                age, seen = ((far.get("snap_age_src_s"), far["ts"]) if far else (r.get("repl_lag_s"), r["ts"]))
+                if not dest or (not far and dest.split("/")[0] == pool and r.get("location") != "offsite"):
+                    continue
+                if age is None:
+                    vague.append(where)
+                else:
+                    copies.append((dest in failed, False, max(0, age + now - seen), where))
+            for L, ts in links.get((ag, r["name"]), []):
+                try:
+                    partial = bool(json.loads(L.get("excludes") or "[]"))
+                except (ValueError, TypeError):
+                    partial = False
+                copies.append((f"removable:{L['removable']}" in failed, partial, max(0, now - ts),
+                               f"the drive {L['removable']}"))
+        found[(ag, src)] = (pool, copies, vague)
+    def related(ag, src):
+        return any(a == ag and (c or v) and (src.startswith(o + "/") or o.startswith(src + "/"))
+                   for (a, o), (_, c, v) in found.items())
+    for (ag, src), group in groups.items():
+        pool, copies, vague = found[(ag, src)]
+        v = {"pool": pool, "dataset": src, "state": "all", "age_s": None}
+        if copies:                       # a copy that failed its drill, or leaves folders out, only when no better one exists
+            bad, partial, age, where = min(copies)
+            v.update(state="age", age_s=age, line=f"If {pool} died now, you would lose the last {_in_words(age)}",
+                     sub=f"newest copy elsewhere: {where}"
+                         + (", without the folders left out of that drive" if partial else "")
+                         + (". That copy failed its restore drill" if bad else ""))
+        elif vague:
+            v.update(state="unknown", line=f"If {pool} died now, Cairn can't tell what you would lose",
+                     sub=f"no known age for the copy at {', '.join(vague)}")
+        elif all(r["type"] == "zfs-local" for r in group) and related(ag, src):
+            continue
+        else:
+            v.update(line=f"If {pool} died now, you would lose all of it",
+                     sub="Cairn knows of no replica on another pool and no drive copy (borg and other jobs are not counted)")
+        for r in group:
+            r["loss"] = v
+
+def _loss_line(v):
+    """The card's "what would I lose" line."""
+    if not v:
+        return ""
+    return f'<div class="loss {v["state"]}"><b>{_esc(v["line"])}</b><small>{_esc(v["sub"])}</small></div>'
+
+LOSS_SHOWN = 4   # names per group in the summary before "N more"
+
+def _loss_html(rows, pair_views, multi_agent=False):
+    """The same for the whole fleet, one line per pool, under the summary tiles."""
+    pools, seen = {}, set()
+    for r in [v["r"] for v in pair_views] + rows:
+        v = r.get("loss"); ag = r.get("agent") or ""
+        if v and (ag, v["dataset"]) not in seen:
+            seen.add((ag, v["dataset"]))
+            pools.setdefault((ag, v["pool"]), []).append((r["name"], v))
+    def names(items):
+        out = [f"<b>{_esc(n)}</b>" + (f", {_in_words(v['age_s'])}" if v["state"] == "age" else "")
+               for n, v in items[:LOSS_SHOWN]]
+        return "; ".join(out + ([f"{len(items) - LOSS_SHOWN} more"] if len(items) > LOSS_SHOWN else []))
+    out = ""
+    for (ag, pool), items in sorted(pools.items()):
+        of = lambda st: sorted((i for i in items if i[1]["state"] == st), key=lambda i: (-(i[1]["age_s"] or 0), i[0]))
+        parts = [f"{label}{':' if st == 'age' else ''} {names(of(st))}" for st, label in
+                 (("all", "everything in"), ("age", "changes since the last copy"), ("unknown", "can't tell for")) if of(st)]
+        at = f" on {_esc(ag)}" if multi_agent and ag else ""
+        out += f'<div class=lossrow><span class=lossp>{_esc(pool)}{at}</span><span>{"<br>".join(parts)}</span></div>'
+    return f'<div class=stile><div class=lbl>What you would lose if a pool died now</div>{out}</div>' if out else ""
 
 DRILL_CLS = {"proven": "ok", "stale": "warn", "failed": "crit", "never": "unk"}
 
@@ -5341,7 +5508,7 @@ def _card(r, can_act, viewer=False, cid=""):
     idattr = f' id="{cid}"' if cid else ""
     return (f'<div class="card {card_cls}"{idattr} data-t="{n}"><div class="ch"><span class="cn">{title}{_tier_badge(r.get("tier"))}</span>'
             f'<span class="chr"><span class="cbusy" data-tip="action running"></span>'
-            f'<span class="cs">{cs_text}</span></span></div>{src_html}{sched_html}{mr_html}{scrub_html}{why_html}{drill_html}'
+            f'<span class="cs">{cs_text}</span></span></div>{src_html}{sched_html}{mr_html}{scrub_html}{why_html}{_loss_line(r.get("loss"))}{drill_html}'
             f'{_aide_html(r, can_act, viewer)}{_pool_errors_html(r, viewer)}{ack_html}{_acts(r, can_act, viewer)}{_removable_links_html(r, viewer)}'
             f'{hist_html}{log_html}{hide_html}</div>')
 
@@ -5401,6 +5568,8 @@ def _hero_steel(rows, h, gpct, glabel):
     verdict = {"OK": "All healthy", "WARN": "Attention", "CRIT": "Critical",
                "UNKNOWN": "Unknown"}.get(h["severity"], h["severity"])
     vsub = f'{c.get("WARN",0)} warning(s) · {c.get("CRIT",0)} critical · {h["targets"]} targets'
+    if h["failed_drills"]:
+        vsub += f' · {h["failed_drills"]} failed restore drill{"s" if h["failed_drills"] != 1 else ""}'
     ts = time.strftime("%Y-%m-%d %H:%M", time.localtime(h["ts"]))
     glyph = ('<path d="M18 29l6 6 12-13" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>'
              if h["severity"] == "OK" else
@@ -5449,6 +5618,7 @@ def _live_model(conn, viewer):
     capable = {x["name"] for x in conn.execute(
         "SELECT name FROM agents WHERE can_execute=1").fetchall()}
     _annotate_drills(conn, rows, viewer)   # before pairing: a pair card shares these row dicts
+    _annotate_loss(conn, rows)
     pair_views, paired_keys = pairing(conn, rows)
     rows = [r for r in rows if (r["agent"], r["name"]) not in paired_keys]  # halves render as one pair card
     multi_agent = len({r.get("agent") for r in rows}) > 1
@@ -5545,7 +5715,8 @@ def cards_fragment(request: Request):
     """Live-refresh source of truth: the SAME cards the page renders, as fully-populated HTML keyed by
     a stable per-tab id, grouped by tab -> pane. The client swaps each card's outerHTML in place (and
     inserts/removes on appearance/disappearance), so every field on every card type stays current with
-    zero per-card JS. `attention` is the "Needs attention" strip. Shape: {attention, tabs:[{tab, panes:[{pid, container, cards:[{cid, html}]}]}]}."""
+    zero per-card JS. `attention` is the "Needs attention" strip, `loss` the
+    "what you would lose" summary. Shape: {attention, loss, tabs:[{tab, panes:[{pid, container, cards:[{cid, html}]}]}]}."""
     viewer = getattr(request.state, "role", "admin") == "viewer"
     with db() as conn:
         rows, pair_views, capable, agent_order = _live_model(conn, viewer)
@@ -5560,7 +5731,8 @@ def cards_fragment(request: Request):
             {"pid": p["pid"], "container": _pane_container_id(p["pid"]), "cards": p["cards"]}
             for p in panes]})
     return {"tabs": out, "attention": _attention_html(_attention(rows, pair_views, agent_order),
-                                                      len(agent_order) > 1)}
+                                                      len(agent_order) > 1),
+            "loss": _loss_html(rows, pair_views, len(agent_order) > 1)}
 
 def _hidden_pane_html(retired):
     """The Hidden pane (retired targets, each restorable). ALWAYS returns the wrapper (starts `hidden`,
@@ -5721,7 +5893,7 @@ def index(request: Request):
       <span class=tag id=heattag>{h['targets']} targets · {c.get('OK',0)} ok · {c.get('WARN',0)} warn · {c.get('CRIT',0)} crit · as of {ts}</span></div>
     <div class=heat><div class=heatspan>Last 14 days &nbsp;·&nbsp; {heat_span}</div>
       <table>{heat_rows}</table></div></div></div>
-  <div id=hero-tiles class=herox>{steel_tiles}</div>
+  <div id=hero-tiles class=herox>{steel_tiles}<div id=loss>{_loss_html(rows, pair_views, len(agent_order) > 1)}</div></div>
   <div class=split>
     <div class=rail>
       <div class=gauge-wrap><canvas id=gauge width=300 height=300></canvas>

@@ -336,8 +336,9 @@ What it reads from:
   never read as proof of the vault's copy.
 
 Results: **pass** (every file matched), **failed** (a file read back differently or could not be
-read: a CRIT alert, retried daily), or **not run** (the copy is unreachable: unmounted, locked,
-unplugged, on another host). The 3-2-1 pass/fail itself does not change.
+read: a CRIT alert, retried daily; that copy's card and the header stay CRIT until it passes), or **not run** (the copy is unreachable: unmounted, locked,
+unplugged, on another host). Never proven, or not lately, does not raise the header. The 3-2-1
+pass/fail itself does not change.
 
 It only reads the dataset and the copy. The one place it writes is its scratch directory
 (`~/.cache/cairn/drill`, or `CAIRN_DRILL_SCRATCH`), and it refuses a scratch directory inside a
@@ -346,6 +347,15 @@ compared by its first 256 MB. ZFS copies are drilled in the agent's off-peak hou
 (`CAIRN_RECOVER_WALK_HOURS`); **Test restore** on a card runs one now. History is at
 `GET /api/v1/backup/drills`. It needs an execute-capable agent on 0.55 or newer; settings are in
 [AGENT.md](AGENT.md).
+
+## What would I lose?
+
+Each dataset's card says what would be gone if the pool it lives on died now: **If tank died now, you
+would lose the last 14 hours**. Under the summary tiles the same is listed for every pool. It is the age
+of the newest copy that lives somewhere else: a replica on another pool (its newest snapshot shared with
+the source), the copy another agent holds, or a removable drive's last sync. A copy on the same pool
+doesn't count, and one that failed its restore drill, or leaves folders out, counts only when there is no
+better one. Borg and other backup jobs aren't counted.
 
 ## Using the dashboard
 
