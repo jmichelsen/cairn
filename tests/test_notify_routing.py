@@ -29,7 +29,7 @@ def _env(tmp_path):
     e["NOTIFY_LOG"] = str(tmp_path / "cairn.log")
     # neutralize any inherited routing/force flags so each test starts from documented defaults
     for k in ("EMAIL_CRIT", "EMAIL_WARN", "EMAIL_INFO", "NOTIFY_INFO_EMAIL",
-              "NOTIFY_GOTIFY_WARN", "NOTIFY_FORCE_GOTIFY", "GOTIFY_URL", "GOTIFY_TOKEN"):
+              "NOTIFY_GOTIFY_WARN", "NOTIFY_FORCE_GOTIFY", "NOTIFY_FORCE_EMAIL", "GOTIFY_URL", "GOTIFY_TOKEN"):
         e.pop(k, None)
     return e, captured, state
 

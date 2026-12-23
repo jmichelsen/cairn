@@ -408,6 +408,37 @@ only gone quiet, and a line on the card and under the summary tiles for three da
 card's severity: it is a guess from sizes, and a big import looks the same. Received copies are not judged;
 their source is. `GET /api/v1/backup/churn` shows what it sees now, also while it is off.
 
+## The weekly all-clear
+
+Cairn is silent when all is well, and from the outside that looks the same as Cairn being broken. It can send
+one short message a week instead:
+
+```text
+All clear: 14 backups OK
+
+All 14 backups are OK, and so are 22 other checks.
+Every report is fresh; the oldest came 12 minutes ago.
+Of 9 off-site copies, the oldest is 9 hours old (photos).
+Drive usb-a: last synced 12 days ago.
+```
+
+It is **off by default**. Set `CAIRN_ALL_CLEAR=on` (Sunday) or a weekday such as `friday` in
+`config/cairn.env` and restart the API; `CAIRN_ALL_CLEAR_HOUR` is the hour (default 9, the container's
+clock). It goes out by email whatever `EMAIL_INFO` says, and to Gotify if that is set up.
+
+It says "all clear" only when nothing speaks against it. Otherwise the message is titled **Not all clear** and
+lists why. Any of these is enough:
+
+- an agent that is late, or a target whose report is missing, old or dated in the future;
+- anything WARN, CRIT or UNKNOWN, **also when acknowledged**;
+- a target its agent stopped reporting in the last 8 days, on purpose or not;
+- a copy on another agent with no snapshot, or one more than 7 days old (fine if its source is as old and
+  its own agent reports that as OK);
+- a finding of the quiet-change alarm, if that is on.
+
+Hidden targets are not checked, and the message names them. If the week's message doesn't come, Cairn may not
+be able to reach you. `GET /api/v1/backup/all-clear` shows what it would say now, also while it is off.
+
 ## Using the dashboard
 
 - **Cards** are grouped per agent (the agent tiles double as tabs). Click a severity count in the
@@ -696,6 +727,7 @@ phase1/   api.py                control plane: report ingest, intent routing, vi
           sanoid_parser.py      freshness thresholds from sanoid.conf
           drill.py              restore drill: read files back from a copy and compare
           churn.py              quiet-change alarm: is a dataset changing far more or less than usual
+          allclear.py           the weekly all-clear: is everything fine, and if not, why
           runway.py             how many days until a pool is full
           wayback.py            the way-back sheet: a printable page that says how to restore
           schema.sql            SQLite schema
