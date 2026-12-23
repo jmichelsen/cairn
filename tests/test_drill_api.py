@@ -473,3 +473,23 @@ def test_restore_drill_dry_run_reads_nothing(monkeypatch):
     out = _intent(monkeypatch, calls, "photos", {"dryrun": True})["/api/v1/backup/intents/7/result"]
     assert out["dryrun"] is True and out["output"].startswith("[DRY-RUN]")
     assert calls["zfs"] == [] and "/api/v1/backup/agent/drill" not in dict(calls["posts"])
+
+
+def test_no_test_restore_button_for_an_agent_older_than_0_55():
+    _web(); _fleet("cd9")
+    with api.db() as conn:
+        conn.execute("INSERT INTO agents(name,can_execute,last_report_ts,report_interval,agent_version) "
+                     "VALUES('cd9',1,?,120,'0.54.2') ON CONFLICT(name) DO UPDATE SET agent_version='0.54.2'",
+                     (int(time.time()),))
+        rows = api.latest_status(conn)
+        api._annotate_no_drill(conn, rows)
+        api._annotate_drills(conn, rows, False)
+        conn.commit()
+    r = {x["name"]: x for x in rows if x.get("agent") == "cd9"}
+    assert "Test restore" not in api._card(r["photos"], can_act=True)
+    assert "Test restore" not in api._card(r["wd"], can_act=True)
+    with api.db() as conn:
+        conn.execute("UPDATE agents SET agent_version='0.55.0' WHERE name='cd9'"); conn.commit()
+        rows = api.latest_status(conn); api._annotate_no_drill(conn, rows); api._annotate_drills(conn, rows, False)
+    r = {x["name"]: x for x in rows if x.get("agent") == "cd9"}
+    assert ">Test restore<" in api._card(r["photos"], can_act=True)
