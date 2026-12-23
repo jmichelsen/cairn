@@ -3497,6 +3497,8 @@ button.scrubbtn[disabled]{opacity:.6;cursor:progress}
 .herox{display:none}
 .panel[data-hero=steel] #hero-steel,
 .panel:not([data-hero]) #hero-steel,
+.panel[data-hero=steel] #hero-tiles,
+.panel:not([data-hero]) #hero-tiles,
 .panel[data-hero=heat] #hero-heat{display:block}
 /* steel-style summary hero */
 .sumband{display:flex;flex-wrap:wrap;align-items:center;gap:18px 30px;padding:20px 26px;
@@ -3520,6 +3522,18 @@ button.scrubbtn[disabled]{opacity:.6;cursor:progress}
 .sumchip i{width:9px;height:9px;border-radius:2px;flex:none}
 .sumasof{margin-left:auto;color:var(--mut);font-size:12px;text-align:right;line-height:1.7}
 .sumasof b{color:var(--ink);font-family:"Roboto Mono";font-weight:500}
+/* "Needs attention": phone width only (shown in the media block below) */
+#attn{display:none;padding:14px 16px 4px}
+#attn h3{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--mut);margin:0 0 8px}
+.atrow{display:flex;align-items:flex-start;gap:10px;min-height:44px;margin-bottom:8px;padding:10px 12px;color:var(--ink);
+  text-decoration:none;background:var(--surf);border:1px solid var(--line);border-left:3px solid var(--warn);border-radius:9px}
+.atrow.crit{border-left-color:var(--crit)}
+.atrow .ats{flex:none;width:44px;font-size:12px;line-height:21px;font-weight:700;color:var(--warn)}
+.atrow.crit .ats{color:var(--crit)}
+.atrow .atb{min-width:0;font-size:14px;line-height:1.5;overflow-wrap:anywhere}
+.atrow small{font-size:12px;color:var(--mut)}
+.atrow .atw{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;color:var(--mut)}
+#attn summary{min-height:44px;line-height:44px;font-size:14px;color:var(--acc);cursor:pointer}
 .sumtiles{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;padding:20px 26px 4px}
 .stile{background:var(--surf);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
 .stile .lbl{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--mut);font-weight:700}
@@ -3540,6 +3554,33 @@ button.scrubbtn[disabled]{opacity:.6;cursor:progress}
   .split{grid-template-columns:1fr} .rail{display:none}
   .lg{grid-template-columns:1fr} .tag{margin-left:0;text-align:left}
   .sumtiles{grid-template-columns:1fr} .sumasof{margin-left:0;text-align:left}
+  #attn:not(:empty){display:block}
+  /* tap targets: 44px. The text-style ones keep their look and grow by padding. */
+  .panel button,.uim-box button,.panel select,.rl-exadd,.recinput,.uim-in,.drysw,.uim-chk,.recdir,
+  .cfgbanner summary,.actrow.hasout .ahead{min-height:44px}
+  .panel button,.uim-box button{min-width:44px}
+  .signout,.cfoot a,.reccrumb0,.reccrumbi{display:inline-flex;align-items:center;justify-content:center;min-width:44px;min-height:44px}
+  .cfgbanner summary{padding:11px 0}
+  .rl-frow td{height:44px}
+  .crec{flex-wrap:wrap;gap:4px 18px} .crec button{border-bottom:0;text-decoration:underline dotted;text-underline-offset:3px}
+  .cact,.rl-btns,.rl-ctl,.rl-pick{gap:8px}
+  .card .hidebtn{padding:0 8px 0 0;text-align:left}
+  .pane .pbody{margin-top:4px} .chistrow{padding-top:2px}
+  /* type floor: 12px for every label, 14px for the reasons, which are read first */
+  .cfgbanner .cfgfix,.recondesc small,.recrefresh,.recnote code,.reccached,.rectbl th,.recfp,.recrestore,
+  .reclive,.recok,.recfail,.recwait,.recpre,.recfhint,.recnewscan,.recdir .recdc,.recscanhint,
+  .card.pair .pbadge,.phinfo .psev,.phinfo .prole,.phinfo small,.heatspan,.heat .hname,.gauge-cap span,
+  .railsec h3,.gap small,.gtitle,.ackbtn,.card .scrublbl,.card .hidebtn,.hidpane .hida,.hidpane .unhidebtn,
+  .card .cs,.card .src,.card .ml,.card .drill small,.card .drillnote,.cact button,.rl-hd,.tierbadge,#tiptip,
+  .rl-loc,.rl-i,.rl-sz,.rl-mirb,.rl-cen,.rl-ladl,.rl-t,.rl-hint,.rl-addl,.rl-addl code,
+  .rl-btns button,.rl-ctl button,.rl-pick button,.rl-dt,.rl-exbar,.rl-exbar button,.rl-exadd,.rl-exnote,
+  .uim-cmd,.cact .ro,.crec button,.histbtn,.histbtn::before,.chist .ha,.chist .hdry,.chist .ht,.chist .hcmd,
+  .chist .hempty,.chist .hprogtxt,.jrow .jk,.jrow .jv,.jrun,.aiderow .ap,.aiderow .am,.logct,.jlogpre,
+  .smartcard .skpi span,.smprobe,.strhead,.strlbl,.strok,.smt,.smt th,.actrow .as,.actrow .acar,
+  .actrow .aout,.legend h3,.paneh .pt,.paneh .pchev,.paneh .pcount,.robadge,.verold,.verbtn,.cfoot,
+  .stile .lbl,.leg .legmark,.leg .legval{font-size:12px}
+  .card .why,.card .drill{font-size:14px}
+  .jrow{grid-template-columns:84px 1fr}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style>"""
@@ -3547,10 +3588,13 @@ button.scrubbtn[disabled]{opacity:.6;cursor:progress}
 # plain string (NOT an f-string) so JS ${...} and \n survive untouched
 PAGE_SCRIPT = """<script>
 var _seq=0, _busy={};
+function cardBy(attr, val){   // first card whose data attribute is exactly val, whatever characters a name holds
+  return document.querySelector('.card['+attr+'="'+CSS.escape(String(val))+'"]');
+}
 function cardBusy(target, delta){   // ref-counted; marks the card while it has actions in flight
   if(!target) return;
   _busy[target]=Math.max(0,(_busy[target]||0)+delta);
-  var c=document.querySelector('.card[data-t="'+String(target).replace(/"/g,'')+'"]');
+  var c=cardBy('data-t', target);
   if(c) c.classList.toggle('busy', _busy[target]>0);
 }
 function setRow(key, o){
@@ -3903,9 +3947,14 @@ function showAgent(slug){
   try{ localStorage.setItem('bm_agtab', slug); }catch(e){}
 }
 function jumpToCard(){   // deep link (#cc-<agent>-<target>, e.g. from an alert email): open its tab + pane
-  var id=(location.hash||'').slice(1); if(id.indexOf('cc-')!==0) return;
+  jumpTo((location.hash||'').slice(1));
+}
+function jumpTo(id){     // show, scroll to and flash one card (cc-...) or agent tile (ag-...)
+  if(!/^(cc|ag)-/.test(id)) return;
   var c=document.getElementById(id); if(!c) return;
-  var ap=c.closest('[data-agpane]'); if(ap) showAgent(ap.getAttribute('data-agpane'));
+  if(_filter) toggleFilter(_filter);                 // a severity filter may be hiding it
+  var ap=c.closest('[data-agpane]'), slug=ap?ap.getAttribute('data-agpane'):c.getAttribute('data-agtab');
+  if(slug) showAgent(slug);
   var pn=c.closest('.pane'); if(pn && pn.classList.contains('collapsed')) togglePane(pn.getAttribute('data-pane'));
   c.scrollIntoView({block:'center'}); c.classList.add('flash');
   setTimeout(function(){ c.classList.remove('flash'); }, 2500);
@@ -4019,12 +4068,21 @@ function _paneEscalate(c, oldCls){   // a card worsening while its pane is colla
     var sec=c.closest('.pane.grp'); if(sec && sec.classList.contains('collapsed')) sec.classList.add('alerted');
   }
 }
+var _attnHtml=null;
+function setAttention(html){   // the "Needs attention" strip; left alone while unchanged so a tap never misses
+  var box=document.getElementById('attn'); if(!box || html===_attnHtml) return;
+  _attnHtml=html;
+  var d=box.querySelector('details'), open=!!(d && d.open);
+  box.innerHTML=html;
+  d=box.querySelector('details'); if(d) d.open=open;
+}
 async function refreshCards(auto){
   // `auto` = the 20s background tick. Never disturb a card while its folder-diff panel is open: the
   // whole-card swap would collapse the panel and wipe any in-progress exclude edits (checkboxes /
   // typed patterns not yet applied). Explicit refreshes (liveRefresh after Apply/ack) still swap and
   // re-open the panel via _snap/_restoreCard so the updated fit shows.
   var j; try{ j=await (await fetch('/api/v1/backup/cards')).json(); }catch(e){ return; }
+  setAttention(j.attention||'');
   var seen={};
   (j.tabs||[]).forEach(function(tab){ (tab.panes||[]).forEach(function(p){
     var cont=document.getElementById(p.container);
@@ -4143,7 +4201,7 @@ async function refreshAgents(){                          // agent liveness (dead
   var j; try{ j=await (await fetch('/api/v1/backup/agents')).json(); }catch(e){ return; }
   var stale=0;
   (j.agents||[]).forEach(function(a){
-    var c=document.querySelector('.card[data-a="'+String(a.name).replace(/"/g,'')+'"]'); if(!c) return;
+    var c=cardBy('data-a', a.name); if(!c) return;
     var cls=_SEVC[(a.severity||'').toUpperCase()]||'unk';
     // preserve the tab role/active state (this card doubles as a tab); only swap the severity class
     c.className='card '+cls+(c.classList.contains('agenttab')?' agenttab':'')+(c.classList.contains('active')?' active':'');
@@ -4619,6 +4677,12 @@ def _when(ts):
     v = f"{max(1, s//60)}m" if s < 5400 else (f"{s//3600}h" if s < 172800 else f"{s//86400}d")
     return f"in {v}" if fut else f"{v} ago"
 
+def _card_title(r, d):
+    """The name a target's card shows: a drive's device name, a schedule's friendly label, else the name."""
+    if r["type"] == "smart":
+        return (d.get("dev") or "").split("/")[-1] or r["name"].split(":")[-1]
+    return d.get("label") or r["name"]
+
 def _agent_card(a, viewer=False, tab=None, active=False):
     """Liveness card for one reporting agent - the dead-man's-switch surface (e.g. the vault). When
     `tab` (a slug) is given the card doubles as a TAB: clicking it switches to that agent's pane."""
@@ -4644,7 +4708,7 @@ def _agent_card(a, viewer=False, tab=None, active=False):
     else:
         ver_html = ""
     cls = f"card {sev}" + (f" agenttab{' active' if active else ''}" if tab else "")
-    tabattrs = f' onclick="showAgent({_js(tab)})" data-agtab="{tab}" role=tab' if tab else ""
+    tabattrs = f' onclick="showAgent({_js(tab)})" data-agtab="{tab}" id="ag-{tab}" role=tab' if tab else ""
     return (f'<div class="{cls}" data-a="{n}"{tabattrs}><div class="ch"><span class="cn">{n}</span>'
             f'<span class="chr"><span class="cs">{cs}</span></span></div>'
             f'<div class="src">{_esc(role)}</div>'
@@ -4729,7 +4793,7 @@ def _smart_card(r, cid=""):
     sev = SEVCLS.get(r["severity"], "unk")
     acked = r.get("acked")
     card_cls, cs_text = ("ack", "ACK’D") if acked else (sev, r["severity"])
-    devname = _esc((d.get("dev") or "").split("/")[-1] or nm.split(":")[-1])
+    devname = _esc(_card_title(r, d))
     proto = (d.get("proto") or "").upper()
     kind = ("NVMe SSD" if proto == "NVME"
             else "SSD" if d.get("is_ssd")
@@ -5268,7 +5332,7 @@ def _card(r, can_act, viewer=False, cid=""):
         ack_html = f'<button class=ackbtn onclick="ackTarget({nj},{_ackagj})">Acknowledge</button>'
     else:
         ack_html = ""
-    title = _esc(d["label"]) if d.get("label") else n     # schedule cards carry a friendly label
+    title = _esc(_card_title(r, d))
     # Hide: stop monitoring a target you don't care about (e.g. an OS pool or a pool you don't back
     # up). Admin-only; restorable from the Hidden pane. target_id comes from the joined status row.
     hide_html = "" if (viewer or not r.get("target_id")) else (
@@ -5297,7 +5361,8 @@ def _heatmap(order_names):
     return out, f"{days[0]} → {days[-1]}"
 
 def _hero_steel(rows, h, gpct, glabel):
-    """Steel-style summary header: verdict + 3-2-1 badge / capacity / restore-points tiles.
+    """Steel-style summary header as (verdict band, 3-2-1 badge / capacity / restore-points tiles);
+    the "Needs attention" strip sits between them.
     An alternative to the 14-day heatmap hero (toggled client-side)."""
     sc = scorecard(); cards = sc["cards"]
     npass = sum(1 for c in cards if c["pass_321"]); ntot = len(cards)
@@ -5351,7 +5416,7 @@ def _hero_steel(rows, h, gpct, glabel):
       <div class="sumverd {vcls}" id=sumverd>{shield}<div><div class=vt>{verdict}</div><div class=vs>{vsub}</div></div></div>
       <div class=sumchips>{chips}</div>
       <div class=sumasof>as of<br><b>{ts}</b></div>
-    </div>
+    </div>""", f"""
     <div class=sumtiles>
       <div class=stile><div class=lbl>3-2-1 coverage</div>
         <div class=big style="color:var(--{s_cls})">{s_big}</div><div class=sub>{s_sub}</div>
@@ -5398,12 +5463,55 @@ def _live_model(conn, viewer):
 def _pane_container_id(pid):
     return "cards-" + _slug(pid)
 
+def _card_id(agslug, name):
+    """A card's stable element id: one per agent tab and target. Alert emails deep-link to it."""
+    return f"cc-{agslug}-{_slug(name)}"
+
+ATTN_SHOWN = 5   # rows in the "Needs attention" strip before the rest fold under "N more"
+
+def _attention(rows, pair_views, agents):
+    """Everything that is CRIT or WARN and not acknowledged, worst first: silent agents, then targets.
+    Same rules as health(), so the strip and the header's counts agree: a replication pair is one entry,
+    at its worst half. `cid` is the element to jump to."""
+    out = []
+    for a in agents:
+        last = _ago(a["last_report_ts"]) if a.get("last_report_ts") else "never"
+        out.append({"severity": a["severity"], "name": a["name"], "agent": "", "kind": 0,
+                    "why": f"agent not reporting, last seen {last}", "cid": "ag-" + (_slug(a["name"]) or "agent")})
+    def target(r, sev, title, name):
+        ag = r.get("agent") or "?"
+        out.append({"severity": sev, "name": title, "agent": ag, "kind": 1, "why": _reason(r),
+                    "cid": _card_id(_slug(ag) or "agent", name)})
+    for r in rows:
+        if not r.get("acked"):
+            target(r, r["severity"], _card_title(r, json.loads(r.get("detail_json") or "{}")), r["name"])
+    for v in pair_views:
+        halves = [v["r"], v["l"], *v.get("legs", [])]
+        bad = next((h for h in halves if h["severity"] == v["severity"]), v["r"])
+        target(bad, v["severity"], v["r"]["name"], v["r"]["name"])
+    return sorted((i for i in out if i["severity"] in ("CRIT", "WARN")),
+                  key=lambda i: (SEV_ORDER[i["severity"]], i["kind"], i["name"], i["agent"]))
+
+def _attention_html(items, multi_agent=False):
+    """Inside of the phone-width "Needs attention" strip; empty when nothing does."""
+    if not items:
+        return ""
+    def row(i):
+        ag = f' <small>{_esc(i["agent"])}</small>' if multi_agent and i["agent"] else ""
+        why = f'<span class=atw>{_esc(i["why"])}</span>' if i["why"] else ""
+        return (f'<a class="atrow {SEVCLS[i["severity"]]}" href="#{i["cid"]}" '
+                f'onclick="jumpTo({_js(i["cid"])});return false"><span class=ats>{i["severity"]}</span>'
+                f'<span class=atb><b>{_esc(i["name"])}</b>{ag}{why}</span></a>')
+    more = items[ATTN_SHOWN:]
+    rest = f'<details><summary>{len(more)} more</summary>{"".join(map(row, more))}</details>' if more else ""
+    return f'<h3>Needs attention</h3>{"".join(map(row, items[:ATTN_SHOWN]))}{rest}'
+
 def _tab_panes(subset, my_pairs, agslug, capable, viewer):
     """The ORDERED panes for one agent tab: a Replication pane (if any pairs) then type-grouped panes.
     Each pane = {pid, label, cards:[{cid, html}]}; every card carries a stable per-tab id so the live
     refresh can swap the whole server-rendered card (single source of truth) instead of hand-patching
     individual fields. A new card TYPE wired into _card / a new renderer is live automatically."""
-    def _cid(name): return f"cc-{agslug}-{_slug(name)}"
+    def _cid(name): return _card_id(agslug, name)
     panes = []
     if my_pairs:
         pv = sorted(my_pairs, key=lambda v: (SEV_ORDER.get(v["severity"], 9), v["r"]["name"]))
@@ -5437,7 +5545,7 @@ def cards_fragment(request: Request):
     """Live-refresh source of truth: the SAME cards the page renders, as fully-populated HTML keyed by
     a stable per-tab id, grouped by tab -> pane. The client swaps each card's outerHTML in place (and
     inserts/removes on appearance/disappearance), so every field on every card type stays current with
-    zero per-card JS. Shape: {tabs:[{tab, panes:[{pid, container, cards:[{cid, html}]}]}]}."""
+    zero per-card JS. `attention` is the "Needs attention" strip. Shape: {attention, tabs:[{tab, panes:[{pid, container, cards:[{cid, html}]}]}]}."""
     viewer = getattr(request.state, "role", "admin") == "viewer"
     with db() as conn:
         rows, pair_views, capable, agent_order = _live_model(conn, viewer)
@@ -5451,7 +5559,8 @@ def cards_fragment(request: Request):
         out.append({"tab": agslug, "panes": [
             {"pid": p["pid"], "container": _pane_container_id(p["pid"]), "cards": p["cards"]}
             for p in panes]})
-    return {"tabs": out}
+    return {"tabs": out, "attention": _attention_html(_attention(rows, pair_views, agent_order),
+                                                      len(agent_order) > 1)}
 
 def _hidden_pane_html(retired):
     """The Hidden pane (retired targets, each restorable). ALWAYS returns the wrapper (starts `hidden`,
@@ -5590,7 +5699,8 @@ def index(request: Request):
     verdict = {"OK": "All healthy", "WARN": "Attention", "CRIT": "Critical",
                "UNKNOWN": "Unknown"}.get(h["severity"], h["severity"])
     vcls = SEVCLS.get(h["severity"], "unk")
-    steel_hero = _hero_steel(rows, h, gpct, glabel)
+    steel_hero, steel_tiles = _hero_steel(rows, h, gpct, glabel)
+    attn_html = _attention_html(_attention(rows, pair_views, agent_order), len(agent_order) > 1)
     dry_html = "" if viewer else (
         '<label class=drysw data-tip="When on, every action runs a safe dry-run probe (native -n / read-only) instead of executing">'
         '<input type=checkbox id=drychk onchange="setDry(this.checked)"><span>Dry-run</span></label>')
@@ -5605,11 +5715,13 @@ def index(request: Request):
     <a class=signout href=# onclick="lo.submit();return false">sign out</a></div>
   {warm_banner}{cfg_banner}{recon_banner}
   <div id=hero-steel class=herox>{steel_hero}</div>
+  <nav id=attn aria-label="Needs attention">{attn_html}</nav>
   <div id=hero-heat class=herox><div class=hero>
     <div class=hero-top><span class="verd {vcls}" id=heatverd>{verdict}</span>
       <span class=tag id=heattag>{h['targets']} targets · {c.get('OK',0)} ok · {c.get('WARN',0)} warn · {c.get('CRIT',0)} crit · as of {ts}</span></div>
     <div class=heat><div class=heatspan>Last 14 days &nbsp;·&nbsp; {heat_span}</div>
       <table>{heat_rows}</table></div></div></div>
+  <div id=hero-tiles class=herox>{steel_tiles}</div>
   <div class=split>
     <div class=rail>
       <div class=gauge-wrap><canvas id=gauge width=300 height=300></canvas>
