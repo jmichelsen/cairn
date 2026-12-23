@@ -310,7 +310,8 @@ scorecard counts:
   of each for a confirmed removable-drive copy that has synced or been content-verified within
   `CAIRN_REMOVABLE_STALE_D` days (default 90).
 - **off-site**: a destination marked `location: offsite`, or a destination another agent holds
-  (a vault whose `zfs-local` source is exactly this target's `dest`, i.e. a merged pair).
+  (a vault whose `zfs-local` source is exactly this target's `dest`, i.e. a merged pair), or a fresh copy on
+  a removable drive [you keep somewhere else](#where-the-drive-is).
 
 A dataset passes with **3+ copies, 2+ media and 1+ off-site**; the overall badge passes only when
 every tier A dataset does (and fails if there are none). Each failing card says what's missing (no
@@ -387,6 +388,17 @@ after a change.
   rclone. Datasets with no copy elsewhere, jobs Cairn only sees running (backupninja) and hidden targets are
   listed by name at the end.
 - Cairn builds the commands from names and has not run them. Try one on something small while nothing is wrong.
+
+## Where the drive is
+
+The reminder to plug a drive in is no use if nobody remembers where it was put. On a removable drive's card,
+**Note its place** says where it is kept ("fire safe", "office drawer"), before or after you unplug it. The
+card, the reminder and the way-back sheet then say so, with the date the drive was last seen plugged in.
+
+Tick **somewhere else** when that place is away from the originals: a fresh copy on the drive then counts as
+the dataset's off-site copy. It stops counting while the drive is plugged in, once its copy is over
+`CAIRN_REMOVABLE_STALE_D` days old, and after it has been plugged in until you say where it went, since Cairn
+can't see whether it was taken back. Only admins see the place; a read-only account sees the date.
 
 ## Quiet-change alarm
 

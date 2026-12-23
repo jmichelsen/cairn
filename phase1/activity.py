@@ -14,6 +14,7 @@ COLUMNS = {
                "hostname", "host_conflict", "host_conflict_ts"},
     "auth_tokens": {"role", "kind", "label", "parent", "expires_ts", "created_ts", "last_used_ts", "active"},
     "ci_status": {"name", "status", "ref", "url", "updated_ts"},
+    "drive_places": {"agent", "name", "place", "offsite", "place_ts", "attached", "seen_ts", "plugged_ts"},
     "intents": {"id", "target_id", "action", "opts", "state", "requested_by", "created_ts", "claimed_ts",
                 "claimed_by", "result", "result_ts", "notified", "progress", "progress_ts"},
     "reconcile_dismissed": {"pair", "ts"},
