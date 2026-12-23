@@ -15,6 +15,8 @@
 #     digest    : hold it for the once-daily summary email
 #     off       : never email this severity   (default for INFO, unless NOTIFY_INFO_EMAIL=1)
 #   Gotify/push is NOT affected by routing - urgent pushes always go out immediately.
+#   NOTIFY_FORCE_EMAIL=1 (per call) emails now whatever the policy says: the weekly all-clear, which
+#   is only sent when someone turned it on.
 #   Back-compat: with none of EMAIL_* set, behavior is identical to before (CRIT+WARN email
 #   immediately, INFO emails only when NOTIFY_INFO_EMAIL=1).
 #
@@ -157,11 +159,12 @@ push_gotify() {
   # curl exits 0 for ANY completed request incl 4xx/5xx (no --fail), so we MUST inspect the HTTP
   # status - otherwise a bad/expired token (401) or wrong app (404) gets logged as "pushed" and the
   # push silently never arrives. Capture the code and only treat 2xx as success.
+  # --form-string, not -F: -F cuts a value off at the first ";" and reads a leading "@" as a file name.
   code=$(curl -s -m 8 -o /dev/null -w '%{http_code}' \
     -H "X-Gotify-Key: ${GOTIFY_TOKEN}" \
-    -F "title=[$SEV] $TITLE" \
-    -F "message=$BODY" \
-    -F "priority=$prio" \
+    --form-string "title=[$SEV] $TITLE" \
+    --form-string "message=$BODY" \
+    --form-string "priority=$prio" \
     "${GOTIFY_URL%/}/message" 2>>"$LOG")
   case "$code" in
     2??) log "gotify pushed: $TITLE" ;;
@@ -178,6 +181,7 @@ case "$SEV" in
   WARN) EMAIL_POLICY="${EMAIL_WARN:-immediate}" ;;
   INFO) EMAIL_POLICY="${EMAIL_INFO:-$_info_default}" ;;
 esac
+[ "${NOTIFY_FORCE_EMAIL:-0}" = "1" ] && EMAIL_POLICY=immediate
 
 route_email() {
   case "$EMAIL_POLICY" in

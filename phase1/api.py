@@ -33,6 +33,7 @@ import applog               # the debug log (vendored; activity.py holds cairn's
 import applog.asgi
 import activity
 import churn                # quiet-change alarm: is a dataset changing far more or less than usual
+import allclear             # the weekly all-clear: is everything fine, and why not
 import runway               # how many days until a pool is full
 import wayback              # the way-back sheet: a printable page that says how to restore
 DAY = 86400
@@ -45,6 +46,7 @@ async def _lifespan(app):
     _start_digest_task()      # once-daily email-digest flush (no-op unless CAIRN_DIGEST_HOUR set)
     _start_db_backup_task()   # nightly consistent SQLite copy for file-level backups (borg etc.)
     _start_churn_task()       # quiet-change alarm (no-op unless CAIRN_CHURN_ALARM=on)
+    _start_all_clear_task()   # weekly all-clear message (no-op unless CAIRN_ALL_CLEAR is set)
     yield
 
 app = FastAPI(title="Cairn", version="1.0", lifespan=_lifespan)
@@ -1337,20 +1339,24 @@ def _one_line(s):
     """Control characters (CR, LF, tabs, ...) become spaces: for anything that ends up in a header."""
     return re.sub(r"[\x00-\x1f\x7f]+", " ", str(s or "")).strip()
 
-def dispatch_alert(sev, title, body, key, info_email=False, force_gotify=False, cooldown=None):
+def dispatch_alert(sev, title, body, key, info_email=False, force_gotify=False, cooldown=None,
+                   force_email=False):
     """Central alerting - the API is the only place email/Gotify go out (agents carry no creds).
     force_gotify: push to Gotify even for a WARN/INFO (used by the removable 2nd-leg reminder + its
     'refreshed' confirmation, so they reach your phone, not just email). cooldown: per-key window in
-    seconds overriding notify.sh's severity default (e.g. weekly re-nudge, or 0 for a one-shot notice)."""
+    seconds overriding notify.sh's severity default (e.g. weekly re-nudge, or 0 for a one-shot notice).
+    force_email: mail it now whatever EMAIL_<severity> says, for a message someone asked for by name."""
     if not os.path.exists(NOTIFY_SH):
         return
-    if sev == "INFO" and not info_email and not force_gotify:
+    if sev == "INFO" and not (info_email or force_gotify or force_email):
         return
     env = dict(os.environ)
     if info_email:
         env["NOTIFY_INFO_EMAIL"] = "1"
     if force_gotify:
         env["NOTIFY_FORCE_GOTIFY"] = "1"
+    if force_email:
+        env["NOTIFY_FORCE_EMAIL"] = "1"
     if cooldown is not None:
         env["NOTIFY_COOLDOWN"] = str(int(cooldown))
     # The title becomes a mail Subject: header and carries agent-supplied names, so no line breaks
@@ -1553,6 +1559,108 @@ def _start_digest_task():
             await asyncio.sleep(60)
     asyncio.get_event_loop().create_task(_loop())
     print(f"[digest] daily email-digest flush at {DIGEST_HOUR:02d}:00 local", flush=True)
+
+# ---- weekly all-clear ----
+# Off unless CAIRN_ALL_CLEAR is on (Sunday) or a weekday: nothing is sent. One message a week, at/after
+# CAIRN_ALL_CLEAR_HOUR local, by mail and push. It says "all clear" only when nothing at all speaks against it
+# (allclear.py), and otherwise says what does. GET /api/v1/backup/all-clear shows it at any time.
+try:
+    ALL_CLEAR_DAY = allclear.parse_day(os.environ.get("CAIRN_ALL_CLEAR", "off"))
+except ValueError as e:
+    ALL_CLEAR_DAY = None
+    print(f"[all-clear] CAIRN_ALL_CLEAR={e} is not on, off or a weekday - treated as off", flush=True)
+try:
+    ALL_CLEAR_HOUR = int(os.environ.get("CAIRN_ALL_CLEAR_HOUR", "").strip() or 9)
+    if not (0 <= ALL_CLEAR_HOUR <= 23):
+        raise ValueError
+except ValueError:
+    ALL_CLEAR_HOUR = 9
+    print("[all-clear] CAIRN_ALL_CLEAR_HOUR is not an hour from 0 to 23 - using 9", flush=True)
+ALL_CLEAR_SETTLE_S = 1200   # after a start, agents get this long to check in before they are judged
+_ALL_CLEAR_SENT = None      # the date it last went out, should the stamp file not be writable
+
+def _all_clear(conn, now=None):
+    """This week's message as it would read now: {clear, title, body, problems}. Sends nothing."""
+    now = now or int(time.time())
+    rows = latest_status(conn)
+    for r in rows:
+        r["why"] = _one_line(_reason(r))[:200]
+    pair_views, paired = pairing(conn, rows)
+    by = {(r["agent"], r["name"]): r for r in rows}
+    # From `targets`, not from latest_status: a target with no report at all must not go unnoticed.
+    targets = []
+    for t in conn.execute("SELECT name, type, agent, location FROM targets WHERE enabled=1 ORDER BY name").fetchall():
+        r = by.get((t["agent"], t["name"]))
+        targets.append(r or dict(t, ts=None, severity=None))
+    hidden = _retired_rows(conn)
+    having = {t["agent"] for t in targets} | {t["agent"] for t in hidden}
+    agents = [dict(a, has_targets=a["name"] in having) for a in agent_states(conn, now)]
+    # Disabled but not hidden = its agent stopped reporting it. Said for a week (and a day, for late sends):
+    # either it was taken out on purpose, or a backup has quietly gone.
+    gone = [dict(r) for r in conn.execute(
+        "SELECT t.name, t.agent, MAX(s.ts) ts FROM targets t JOIN status s ON s.target_id=t.id "
+        "WHERE t.enabled=0 AND NOT EXISTS (SELECT 1 FROM target_retired x WHERE x.agent=t.agent AND x.name=t.name) "
+        "GROUP BY t.id HAVING MAX(s.ts)>=? ORDER BY t.name", (now - 8 * DAY,)).fetchall()]
+    copies = _dataset_copies(conn, rows, now)
+    unusual = [f"{ds}: {f['title']}" for (_, ds), f in sorted(_CHURN.items())]
+    probs = [_one_line(p) for p in
+             allclear.problems(now, agents, targets, pair_views, paired, copies, gone, unusual, _in_words)]
+    title, body = allclear.message(now, 6 if ALL_CLEAR_DAY is None else ALL_CLEAR_DAY, targets, probs, copies,
+                                   [t["name"] for t in hidden], _in_words)
+    return {"clear": not probs, "title": title, "body": body, "problems": probs}
+
+def _all_clear_once():
+    """Send this week's message if it is time and it has not gone out today. Stamped before sending: a crash in
+    between costs one message, and a missing one is noticed, where a loop would send it over and over."""
+    global _ALL_CLEAR_SENT
+    t = time.localtime(); stamp = os.path.join(STATE_DIR, "all-clear-last-sent")
+    last = _ALL_CLEAR_SENT
+    if last is None:
+        try:
+            with open(stamp) as f:
+                last = f.read().strip()
+        except OSError:
+            pass
+    if not allclear.due(t, ALL_CLEAR_DAY, ALL_CLEAR_HOUR, last):
+        return None
+    with db() as conn:
+        m = _all_clear(conn)
+    _ALL_CLEAR_SENT = time.strftime("%Y-%m-%d", t)
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(stamp, "w") as f:
+            f.write(_ALL_CLEAR_SENT)
+    except OSError as e:
+        print(f"[all-clear] could not write {stamp}: {e}", flush=True)
+    dispatch_alert("INFO", m["title"], m["body"], "all-clear", force_gotify=True, force_email=True, cooldown=0)
+    print(f"[all-clear] sent: {m['title']}", flush=True)
+    return m
+
+def _start_all_clear_task():
+    """Launch the weekly message loop (called from lifespan startup). No-op unless CAIRN_ALL_CLEAR is set."""
+    if ALL_CLEAR_DAY is None:
+        print("[all-clear] CAIRN_ALL_CLEAR is off - weekly all-clear message disabled", flush=True)
+        return
+    import asyncio
+    async def _loop():
+        loop = asyncio.get_event_loop()
+        await asyncio.sleep(ALL_CLEAR_SETTLE_S)
+        while True:
+            try:
+                await loop.run_in_executor(None, applog.in_job("all-clear")(_all_clear_once))
+            except Exception as e:
+                print(f"[all-clear] loop error: {e}", flush=True)
+            await asyncio.sleep(300)
+    asyncio.get_event_loop().create_task(_loop())
+    print(f"[all-clear] weekly message on {allclear.DAYS[ALL_CLEAR_DAY]} at {ALL_CLEAR_HOUR:02d}:00 local", flush=True)
+
+@app.get("/api/v1/backup/all-clear")
+def all_clear_view():
+    """What the weekly message would say now, whether or not it is on. Sends nothing. (auth: admin/viewer)"""
+    with db() as conn:
+        m = _all_clear(conn)
+    return dict(m, enabled=ALL_CLEAR_DAY is not None, hour=ALL_CLEAR_HOUR,
+                day=None if ALL_CLEAR_DAY is None else allclear.DAYS[ALL_CLEAR_DAY])
 
 # ---- nightly database backup ----
 # A file-level backup (borg, restic, rsync) that reads cairn.db while it is being written can capture
