@@ -214,6 +214,10 @@ each link can independently:
 - choose **additive** vs **mirror** (rsync `--delete`) per dataset,
 - exclude top-level folders to fit a partial mirror.
 
+An admin can note where the drive is kept (`drive_places`, on the server; the agent has no part in it). Reports
+stamp when it was last seen and last plugged in, and a place noted before the latest plug-in is only the last
+known one. Kept somewhere else, the drive's fresh copies count as the off-site leg.
+
 A freshly-linked dataset (nothing on the drive yet) shows its size + fit + a first-sync prompt
 rather than an empty diff, and flags a source that is unmounted or encrypted-and-locked.
 

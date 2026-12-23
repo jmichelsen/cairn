@@ -707,6 +707,19 @@ def _init_db():
                 ts          INTEGER NOT NULL,
                 seen_ts     INTEGER NOT NULL)""")
             c.execute("CREATE INDEX IF NOT EXISTS idx_restore_drills ON restore_drills(agent, dataset, copy, ts)")
+            # Where each removable drive is kept, noted by a person, and when an agent last saw it plugged
+            # in. plugged_ts = the last time it went from unplugged to plugged in: a place noted before
+            # that may no longer hold. attached is NULL until an agent has said. See _drive_places.
+            c.execute("""CREATE TABLE IF NOT EXISTS drive_places (
+                agent      TEXT NOT NULL,
+                name       TEXT NOT NULL,
+                place      TEXT NOT NULL DEFAULT '',
+                offsite    INTEGER NOT NULL DEFAULT 0,
+                place_ts   INTEGER,
+                attached   INTEGER,
+                seen_ts    INTEGER,
+                plugged_ts INTEGER,
+                PRIMARY KEY (agent, name))""")
             # CI pipeline status broker: one row per badge name (e.g. 'tests', 'deploy'), latest wins.
             # CI pushes here (POST /api/v1/ci/status); /badge/{name}.svg renders it. Lets the private
             # GitLab pipelines surface their status publicly without making the pipelines public.
@@ -1205,6 +1218,7 @@ def scorecard():
             cur = removable_fresh.get(L["dataset"])
             if cur is None or lb > cur[1]:
                 removable_fresh[L["dataset"]] = (fresh, lb)
+        drives_away = _datasets_away(conn, now)      # on a drive that is kept somewhere else
         drills = _drill_summary(conn)
     tiera = [r for r in rows if r["type"] == "zfs-repl" and (r["tier"] == "A")]
     # Group by SOURCE dataset: one dataset may have several repl targets (off-site vault + a local 2nd
@@ -1236,14 +1250,18 @@ def scorecard():
             cand = removable_fresh.get(r["name"])
             if cand and (rem is None or cand[1] > rem[1]):
                 rem = cand
-        if rem and rem[0]:                  # confirmed + fresh removable copy: on-site copy on new medium
+        if rem and rem[0]:                  # confirmed + fresh removable copy: one more copy, on new medium
             copies += 1; media += 1
+        away = any((r.get("agent") or "", r["name"]) in drives_away for r in group)
+        if away:                            # that copy is the off-site one, or a second one beside a vault's
+            offsite += 1
         card = dict(name=rep["name"], copies=copies, media=media, onsite=copies - offsite,
                     offsite=offsite, removable=bool(rem and rem[0]),
                     pass_321=(copies >= 3 and media >= 2 and offsite >= 1),
                     note="")
         if rem and rem[0]:
-            card["note"] = "includes a removable 2nd-media copy"
+            card["note"] = ("includes a removable copy, kept off-site" if away
+                            else "includes a removable 2nd-media copy")
         elif rem and not rem[0]:
             card["note"] = "removable copy is STALE - re-sync the external drive"
         elif offsite == 0:
@@ -1263,7 +1281,8 @@ def scorecard():
                         "failed": sum(1 for c in cards if c["restore"]["state"] == "failed"),
                         "oldest_days": max(days) if days and len(days) == len(cards) else None},
             "explain": "3-2-1 = >=3 copies, >=2 media, >=1 off-site. A dataset counts as off-site once "
-                       "a remote vault holds its replica (a different agent reports the destination)."}
+                       "a remote vault holds its replica (a different agent reports the destination), or "
+                       "while a fresh copy is on a removable drive that is kept somewhere else."}
 
 @app.get("/api/v1/backup/coverage-gap")
 def coverage_gap():
@@ -1271,10 +1290,13 @@ def coverage_gap():
     with db() as conn:
         rows = latest_status(conn)
         offsite_keys = {(p["r_agent"], p["r_name"]) for p in _pair_rows(conn)}  # dest held by a vault
+        drives_away = _datasets_away(conn, int(time.time()))
     # SOURCE datasets that have an off-site copy via ANY of their repl targets - so a local 2nd-copy leg
     # of an already-off-site dataset (e.g. michxps -> mediaz) isn't falsely flagged "no off-site copy".
     offsite_srcs = {r["source"] for r in rows
                     if r["type"] == "zfs-repl" and ((r.get("agent") or "", r["name"]) in offsite_keys)}
+    on_drive_away = {(r.get("agent") or "", r.get("source")) for r in rows
+                     if (r.get("agent") or "", r["name"]) in drives_away}
     gaps = []
     for r in rows:
         # a failed restore drill is not a coverage gap: judge what the agent reported
@@ -1288,7 +1310,8 @@ def coverage_gap():
             gaps.append(dict(name=r["name"], gap="not snapshotted", severity=r["severity"]))
         has_offsite = (r.get("location") == "offsite"
                        or ((r.get("agent") or "", r["name"]) in offsite_keys)
-                       or (r["type"] == "zfs-repl" and r.get("source") in offsite_srcs))
+                       or (r["type"] == "zfs-repl" and r.get("source") in offsite_srcs)
+                       or (r.get("agent") or "", r.get("source")) in on_drive_away)
         if r["type"] == "zfs-repl" and not has_offsite:
             gaps.append(dict(name=r["name"], gap="no off-site copy", severity=r["severity"]))
         if r["severity"] == "CRIT" and r["type"] == "zfs-repl":
@@ -1926,6 +1949,8 @@ async def report(request: Request):
                 pass
             if s.get("type") == "smart" and d:
                 _record_smart_day(conn, now, d)
+            if s.get("type") == "removable":
+                _note_drive(conn, agent, name, tid, d, now)
             if sev in ("WARN", "CRIT"):
                 why = ", ".join(d.get("reasons", [])) or (s.get("last_error") or "")
                 if _ack_for(acks, agent, name, sev, why, now):
@@ -1941,7 +1966,10 @@ async def report(request: Request):
                     kw["force_gotify"] = True
                 if "cooldown" in hint:
                     kw["cooldown"] = hint["cooldown"]
-                alerts.append((sev, f"{name}: {sev}", f"[{agent}] {why}".strip(), f"cairn-{name}", kw))
+                text = f"[{agent}] {why}".strip()
+                if s.get("type") == "removable" and d.get("attached") is False:   # "where did I put it?"
+                    text += ". " + _drive_where(_drive_places(conn).get((agent, name)))
+                alerts.append((sev, f"{name}: {sev}", text, f"cairn-{name}", kw))
             elif s.get("type") == "removable" and sev == "OK" and prev_sev == "WARN":
                 # plugged back in and synced current again - one-shot push + email so you know it took.
                 alerts.append(("INFO", f"{name}: 2nd copy refreshed",
@@ -2303,17 +2331,103 @@ def _dataset_encrypted(conn, dataset):
     return bool(conn.execute("SELECT 1 FROM targets WHERE name=? AND encrypted=1 LIMIT 1",
                              (dataset,)).fetchone())
 
-def _log_link_event(conn, removable, action, message):
+def _log_link_event(conn, removable, action, message, agent=None):
     """Record a non-agent link action (confirm/add/unlink) as a COMPLETED intent, so it shows in the
     card's History with a timestamp alongside the agent-run actions (verify, relocate, backup)."""
-    row = conn.execute("SELECT id FROM targets WHERE name=? AND type='removable' "
-                       "ORDER BY (agent IS NULL), id LIMIT 1", (removable,)).fetchone()
+    row = conn.execute("SELECT id FROM targets WHERE name=? AND type='removable' AND (? IS NULL OR agent=?) "
+                       "ORDER BY (agent IS NULL), id LIMIT 1", (removable, agent, agent)).fetchone()
     if not row:
         return
     now = int(time.time())
     conn.execute("INSERT INTO intents(target_id,action,opts,state,requested_by,created_ts,result,result_ts,claimed_by) "
                  "VALUES(?,?,'{}','done','ui',?,?,?,'ui')",
                  (row["id"], action, now, json.dumps({"output": message}), now))
+
+# ---------------- where each removable drive is kept --------------
+PLACE_MAX = 80
+
+def _day(ts):
+    return time.strftime("%d %b %Y", time.localtime(ts)).lstrip("0")
+
+def _note_drive(conn, agent, name, tid, d, now):
+    """Keep a drive's last-seen date and the moment it was last plugged in, from one report's detail. A
+    report that doesn't say whether the drive is there changes nothing."""
+    on = d.get("attached")
+    if on is not True and on is not False:
+        return
+    row = conn.execute("SELECT attached, seen_ts FROM drive_places WHERE agent=? AND name=?", (agent, name)).fetchone()
+    seen = now if on else (row["seen_ts"] if row else None)
+    if not seen:         # unplugged since before this was kept: the reports we still have, else its last sync
+        seen = conn.execute("SELECT MAX(ts) FROM status WHERE target_id=? AND detail_json LIKE '%\"attached\": true%'",
+                            (tid,)).fetchone()[0]
+        last = d.get("last_backup_ts")
+        if not seen and isinstance(last, (int, float)) and 0 < last <= now:
+            seen = int(last)
+    plugged = now if on and not (row and row["attached"]) else None
+    conn.execute("INSERT INTO drive_places(agent,name,attached,seen_ts,plugged_ts) VALUES(?,?,?,?,?) "
+                 "ON CONFLICT(agent,name) DO UPDATE SET attached=excluded.attached, seen_ts=excluded.seen_ts, "
+                 "plugged_ts=COALESCE(excluded.plugged_ts, drive_places.plugged_ts)",
+                 (agent, name, 1 if on else 0, seen, plugged))
+
+def _drive_places(conn):
+    """{(agent, drive): {place, offsite, attached, seen_ts, place_ts, sure}}. sure: nobody has plugged it in
+    since the place was noted, so it should still be there (or go there next, while it is plugged in)."""
+    out = {}
+    for r in conn.execute("SELECT * FROM drive_places").fetchall():
+        v = dict(r)
+        v["sure"] = bool(v["place"]) and (v["place_ts"] or 0) >= (v["plugged_ts"] or 0)
+        out[(v["agent"], v["name"])] = v
+    return out
+
+def _datasets_away(conn, now):
+    """{(agent, dataset name)} with a fresh copy on a drive that is kept somewhere else. Only while that is
+    known: a drive that is plugged in is here, and one that has been since may not have gone back."""
+    away = {k for k, v in _drive_places(conn).items() if v["offsite"] and v["sure"] and v["attached"] == 0}
+    return {(L["agent"], L["dataset"]) for L in _links_for(conn, confirmed_only=True)
+            if (L["agent"], L["removable"]) in away
+            and 0 <= now - max(L["last_backup_ts"] or 0, L["verify_ts"] or 0) <= REMOVABLE_STALE_D * DAY}
+
+def _drive_where(v):
+    """Where an unplugged drive is, for the reminder."""
+    if not v or not v["place"]:
+        out = "Nobody has noted where this drive is"
+    elif v["sure"]:
+        out = f"Where it is: {v['place']}"
+    else:
+        out = f"Last known place: {v['place']} (it has been plugged in since)"
+    return out + (f". Last seen plugged in {_day(v['seen_ts'])}" if v and v["seen_ts"] else "")
+
+@app.post("/api/v1/backup/removable-place")
+async def removable_place(request: Request):
+    """Note where a removable drive is kept: {removable, agent, place, offsite}. offsite = that is somewhere
+    else, so a fresh copy on it counts as the off-site one. An empty place clears it. (auth: admin)"""
+    body = await _json(request)
+    if not isinstance(body, dict) or not all(isinstance(body.get(k) or "", str) for k in ("removable", "agent", "place")):
+        raise HTTPException(400, "removable, agent and place must be text")
+    name = (body.get("removable") or "").strip(); place = re.sub(r"\s+", " ", _one_line(body.get("place")))
+    offsite = bool(body.get("offsite")); now = int(time.time())
+    if len(place) > PLACE_MAX:
+        raise HTTPException(400, f"keep the place under {PLACE_MAX} characters")
+    if offsite and not place:
+        raise HTTPException(400, "say where it is kept")
+    with db() as conn:
+        agent = (body.get("agent") or "").strip() or _removable_agent(conn, name)
+        t = conn.execute("SELECT id FROM targets WHERE agent=? AND name=? AND type='removable' AND enabled=1",
+                         (agent, name)).fetchone()
+        if not t:
+            raise HTTPException(404, f"no removable drive '{name}'")
+        if not conn.execute("SELECT 1 FROM drive_places WHERE agent=? AND name=?", (agent, name)).fetchone():
+            # no report since this was added: start from the last one, or the next would look like a plug-in
+            last = conn.execute("SELECT detail_json FROM status WHERE target_id=? ORDER BY ts DESC LIMIT 1",
+                                (t["id"],)).fetchone()
+            _note_drive(conn, agent, name, t["id"], json.loads((last and last["detail_json"]) or "{}"), now)
+        conn.execute("INSERT INTO drive_places(agent,name,place,offsite,place_ts) VALUES(?,?,?,?,?) "
+                     "ON CONFLICT(agent,name) DO UPDATE SET place=excluded.place, offsite=excluded.offsite, "
+                     "place_ts=excluded.place_ts", (agent, name, place, 1 if offsite else 0, now))
+        _log_link_event(conn, name, "place-set",
+                        (place + (" (somewhere else)" if offsite else "")) or "(cleared)", agent)
+        conn.commit()
+    return {"ok": True, "place": place, "offsite": offsite}
 
 @app.get("/api/v1/backup/agent/removable-links")
 def agent_removable_links(agent: str, removable: str = None):
@@ -3182,7 +3296,8 @@ LEGEND = [
                  "resilver = a disk dropped or went flaky, even once the pool reports healthy."),
     ("CRC / CKSUM", "Checksum or link errors from the kernel - usually a bad cable, HBA lane, or a "
                     "failing disk. Caught even when ZFS silently self-heals them."),
-    ("off-site", "The target has ≥ 1 copy on the remote vault - the '1' in the 3-2-1 rule."),
+    ("off-site", "The target has ≥ 1 copy on the remote vault, or on a removable drive kept somewhere else - "
+                 "the '1' in the 3-2-1 rule."),
     ("enc", "Dataset is encrypted; an off-site copy is held raw and cannot be read there."),
     ("ACK’D", "A known warning you've acknowledged - silenced (counts as healthy in the rollup) until "
               "the condition changes or the acknowledgement lapses. Distinct from UNKNOWN. Click to clear."),
@@ -3803,7 +3918,8 @@ function uiModal(opts){
     var html='';
     if(opts.title) html+='<div class=uim-t>'+esc(opts.title)+'</div>';
     if(opts.body) html+='<div class=uim-b>'+opts.body+'</div>';   // body is trusted HTML from our code
-    if(opts.input) html+='<input id=uim-input class=uim-in '+(opts.input.placeholder?('placeholder="'+esc(opts.input.placeholder)+'" '):'')+'value="'+esc(opts.input.value||'')+'">';
+    if(opts.input) html+='<input id=uim-input class=uim-in '+(opts.input.placeholder?('placeholder="'+esc(opts.input.placeholder)+'" '):'')+(opts.input.max?('maxlength='+opts.input.max+' '):'')+'value="'+esc(opts.input.value||'')+'">';
+    if(opts.after) html+=opts.after;   // trusted HTML too, e.g. a checkbox under the input
     var btns=opts.buttons||[{label:'OK',value:true,cls:'pri uim-focus'}];
     html+='<div class=uim-actions>'+btns.map(function(b,i){ return '<button type=button class="uim-btn '+(b.cls||'')+'" data-i="'+i+'">'+esc(b.label)+'</button>'; }).join('')+'</div>';
     box.innerHTML=html; ov.appendChild(box); document.body.appendChild(ov);
@@ -3890,6 +4006,21 @@ async function confirmLink(id){
   var r=await fetch('/api/v1/backup/removable-links',{method:'POST',
     headers:{'Content-Type':'application/json'}, body:JSON.stringify({id:id})});
   if(r.ok) liveRefresh(); else toast('Confirm failed','err');
+}
+async function placeDrive(btn, removable, agent){   // where the drive is kept; the current values sit on the button
+  var r=await uiModal({title:'Where is '+removable+'?', body:'Note where you keep it. The reminder to plug it in '
+    +'will say so.', input:{placeholder:'e.g. fire safe, office drawer', value:btn.getAttribute('data-place'), max:80},
+    after:'<label class=uim-chk><input type=checkbox id=uim-away'+(btn.getAttribute('data-off')?' checked':'')+'> '
+      +'<span>That is <b>somewhere else</b>, not where the originals are. Its copies then count as off-site.</span></label>',
+    buttons:[{label:'Cancel',value:false,cls:'uim-safe'},{label:'Save',value:true,cls:'pri'}]});
+  if(r.value!==true) return;
+  try{
+    var q=await fetch('/api/v1/backup/removable-place',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({removable:removable, agent:agent, place:r.data['uim-input'], offsite:r.data['uim-away']})});
+    var j=await q.json();
+    if(!q.ok){ toast('Not saved: '+(j.detail||q.status),'err'); return; }
+    toast(j.place?'Place saved':'Place cleared'); liveRefresh();
+  }catch(e){ toast('network error','err'); }
 }
 async function unlink(id){
   if(!(await uiConfirm('Unlink dataset','Remove this dataset link? It stops being backed up to this drive; nothing on the drive is deleted.',{danger:true, okText:'Unlink'}))) return;
@@ -5488,6 +5619,13 @@ def _way_back_model(conn, now=None):
     detail = lambda r: json.loads((r or {}).get("detail_json") or "{}")
     groups = _dataset_copies(conn, rows, now)
     datasets, repos, bare, keys, send = [], [], [], [], {}
+    places = _drive_places(conn)
+    def drive_at(ag, name):
+        v = places.get((ag, name))
+        if not v or not v["place"] or (v["attached"] and not v["sure"]):
+            return f"the drive {name}"
+        return (f"the drive {name} (" + ("last known place" if not v["sure"] else "goes to" if v["attached"]
+                                         else "where it is") + f": {v['place']})")
     def folder(link, drive):
         return os.path.join(detail(drive).get("mount") or "/path/to/the/drive", (link["dest_subpath"] or "").strip("/"))
     def drive_how(link, drive):
@@ -5503,7 +5641,7 @@ def _way_back_model(conn, now=None):
         for c in sorted(g["copies"], key=best):
             c = dict(c)
             if c["kind"] == "drive":
-                c.update(how=drive_how(c["link"], c["drive"]),
+                c.update(where=drive_at(ag, c["link"]["removable"]), how=drive_how(c["link"], c["drive"]),
                          commands=wayback.drive_commands(src, folder(c["link"], c["drive"])))
             else:
                 r, far = c["row"], c["far"]; d = detail(r)
@@ -5568,14 +5706,14 @@ def _way_back_model(conn, now=None):
                 lts = max(L["last_backup_ts"] or 0, L["verify_ts"] or 0)
                 if (L["agent"] or "", L["dataset"]) == (ag, r["name"]) and lts and r["type"] != "rclone":
                     drive = by.get((ag, L["removable"]))
-                    copies.append({"where": f"the drive {L['removable']}", "age": max(0, now - lts),
+                    copies.append({"where": drive_at(ag, L["removable"]), "age": max(0, now - lts),
                                    "how": f"The same, from the folder {L['dest_subpath']} on the drive.",
                                    "commands": wayback.repo_commands(r["type"], r["name"], folder(L, drive))})
             repos.append({"name": r["name"], "agent": ag, "copies": copies})
         elif r["type"] == "removable" and ts and not any(
                 (L["agent"] or "", L["removable"]) == (ag, r["name"]) for L in links):
             mount = d.get("mount") or "/path/to/the/drive"      # one folder, set in the agent's targets.yaml
-            c.update(where=f"the drive {r['name']}", commands=[f"ls -la {wayback.q(mount)}"],
+            c.update(where=drive_at(ag, r["name"]), commands=[f"ls -la {wayback.q(mount)}"],
                      how=f"Plain files{f', copied from {src}' if src else ''}: any computer that can read the drive "
                          "opens them. Copy out what you need.")
             repos.append({"name": r["name"], "agent": ag, "copies": [c]})
@@ -5698,6 +5836,47 @@ def _runway_words(v, pool, seen, now, fed=False):
                 line=f"{pool} is full in about {days_(n)}" if n else f"{pool} is full within a day",
                 sub=f"around {when}, if it keeps filling like this: {moved}"
                     + (". Replication into it stops then" if fed else ""))
+
+def _annotate_places(conn, rows):
+    """r["drive_place"] on each removable drive's card, with whether its copies count as off-site now."""
+    places = _drive_places(conn); fresh = _datasets_away(conn, int(time.time()))
+    links = _links_for(conn, confirmed_only=True)
+    for r in rows:
+        if r["type"] == "removable":
+            k = (r.get("agent") or "", r["name"])
+            r["drive_place"] = dict(places.get(k) or {"place": "", "offsite": 0, "attached": None, "seen_ts": None,
+                                                      "place_ts": None, "sure": False},
+                                    counts=any((L["agent"], L["removable"]) == k and (L["agent"], L["dataset"]) in fresh
+                                               for L in links))
+
+def _place_html(r, viewer=False):
+    """The card's line on where the drive is. A viewer gets the date, not the place."""
+    v = r.get("drive_place")
+    if not v:
+        return ""
+    seen = f"Last seen plugged in {_day(v['seen_ts'])}" if v["seen_ts"] and not v["attached"] else ""
+    if viewer:
+        return f'<div class="loss place"><small>{_esc(seen)}</small></div>' if seen else ""
+    place, sub = v["place"], [seen] if seen else []
+    if v["attached"]:
+        line = f"Goes to: {place}" if v["sure"] else "Plugged in now"
+        sub.append("Plugged in now" if v["sure"] else f"Was kept: {place}" if place else "Note where you will keep it")
+    elif not place:
+        line = "Nobody has noted where this drive is"
+    elif v["sure"]:
+        line = f"Where it is: {place}"; sub.append(f"noted {_day(v['place_ts'])}")
+        if v["offsite"]:
+            sub.append("counts as the off-site copy" if v["counts"] else
+                       f"somewhere else, but nothing synced to it in the last {REMOVABLE_STALE_D} days, "
+                       "so it is too old to count as the off-site copy")
+    else:
+        line = f"Last known place: {place}"
+        sub.append("It has been plugged in since that was noted, so say where it is now"
+                   + (". Until then it doesn't count as the off-site copy" if v["offsite"] else ""))
+    label = "Change place" if v["sure"] else "Note its place"
+    return (f'<div class="loss place"><b>{_esc(line)}</b><small>{_esc(" · ".join(sub))}</small>'
+            f'<div class=rl-btns><button data-place="{_esc(place)}" data-off="{1 if v["offsite"] else ""}" '
+            f'onclick="placeDrive(this,{_js(r["name"])},{_js(r.get("agent") or "")})">{label}</button></div></div>')
 
 def _runway_line(v):
     """The pool card's line, with the look of the "what would I lose" one."""
@@ -5841,7 +6020,7 @@ def _card(r, can_act, viewer=False, cid=""):
     idattr = f' id="{cid}"' if cid else ""
     return (f'<div class="card {card_cls}"{idattr} data-t="{n}"><div class="ch"><span class="cn">{title}{_tier_badge(r.get("tier"))}</span>'
             f'<span class="chr"><span class="cbusy" data-tip="action running"></span>'
-            f'<span class="cs">{cs_text}</span></span></div>{src_html}{sched_html}{mr_html}{scrub_html}{why_html}{_churn_line(r.get("churn"))}{_runway_line(r.get("runway"))}{_loss_line(r.get("loss"))}{drill_html}'
+            f'<span class="cs">{cs_text}</span></span></div>{src_html}{sched_html}{mr_html}{scrub_html}{why_html}{_place_html(r, viewer)}{_churn_line(r.get("churn"))}{_runway_line(r.get("runway"))}{_loss_line(r.get("loss"))}{drill_html}'
             f'{_aide_html(r, can_act, viewer)}{_pool_errors_html(r, viewer)}{ack_html}{_acts(r, can_act, viewer)}{_removable_links_html(r, viewer)}'
             f'{hist_html}{log_html}{hide_html}</div>')
 
@@ -5969,6 +6148,7 @@ def _live_model(conn, viewer):
     _annotate_loss(conn, rows)
     _annotate_churn(rows)
     _annotate_runway(conn, rows)
+    _annotate_places(conn, rows)
     pair_views, paired_keys = pairing(conn, rows)
     rows = [r for r in rows if (r["agent"], r["name"]) not in paired_keys]  # halves render as one pair card
     multi_agent = len({r.get("agent") for r in rows}) > 1

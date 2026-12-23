@@ -186,7 +186,8 @@ source shows even if the vault copy is still fresh). Legs then fold in with the 
 - copies and media: distinct pool names across source and every dest in the group, plus one each
   for a confirmed removable link whose name matches one of the group's target names and that was
   backed up or content-verified within `CAIRN_REMOVABLE_STALE_D` days (default 90);
-- off-site: any target in the group with `location: offsite`, **or** a guaranteed pair as above.
+- off-site: any target in the group with `location: offsite`, a guaranteed pair as above, **or** such a
+  fresh removable copy while its drive is unplugged and noted on its card as kept somewhere else.
   `dest_agent` itself is not read by the scorecard.
 
 A dataset passes with >= 3 copies, >= 2 media and >= 1 off-site.
