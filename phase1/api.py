@@ -35,8 +35,14 @@ import activity
 import churn                # quiet-change alarm: is a dataset changing far more or less than usual
 import allclear             # the weekly all-clear: is everything fine, and why not
 import runway               # how many days until a pool is full
+import upgrade              # a copy of the database before a new version touches it
 import wayback              # the way-back sheet: a printable page that says how to restore
 DAY = 86400
+DB_BACKUP_DIR = os.environ.get("CAIRN_DB_BACKUP_DIR") or os.path.join(os.path.dirname(DB) or ".", "backups")
+try:
+    UPGRADE_SNAPSHOT_KEEP = max(0, int(os.environ.get("CAIRN_UPGRADE_SNAPSHOT_KEEP") or 2))   # 0 = off
+except ValueError:
+    UPGRADE_SNAPSHOT_KEEP = 2
 
 from contextlib import asynccontextmanager
 
@@ -732,7 +738,9 @@ def _init_db():
                 ref        TEXT,
                 url        TEXT,
                 updated_ts INTEGER NOT NULL)""")
+upgrade.before(DB, DB_BACKUP_DIR, CAIRN_VERSION, UPGRADE_SNAPSHOT_KEEP)   # nothing may open the DB before this
 _init_db()
+upgrade.done(DB, CAIRN_VERSION)
 activity.setup(lambda: DB)
 
 def _applog_who(scope):
@@ -899,9 +907,13 @@ async def ci_status_push(request: Request):
 def identify():
     """PUBLIC, unauthenticated instance identity - for LAN discovery (mDNS / subnet scan) to confirm
     'this is Cairn' and show the instance name + version BEFORE any token. Exposes only non-sensitive
-    identity: no counts, no dataset names. Name = CAIRN_NAME, else the hostname."""
+    identity: no counts, no dataset names. Name = CAIRN_NAME, else the hostname.
+    upgrade_snapshot says whether the database was copied before the last upgrade (null on a new install),
+    so a release can be checked without a login; why one was skipped is only in the server's own output."""
+    snap = upgrade.last(DB)
     return {"product": "cairn", "name": _instance_name(),
-            "version": CAIRN_VERSION, "api": "v1", "auth": ["token", "password"]}
+            "version": CAIRN_VERSION, "api": "v1", "auth": ["token", "password"],
+            "upgrade_snapshot": snap and {k: snap.get(k) for k in ("from", "to", "status", "ts")}}
 
 def _instance_name():
     import socket
@@ -1702,7 +1714,6 @@ try:
 except ValueError:
     DB_BACKUP_HOUR = None
 DB_BACKUP_KEEP = max(1, int(os.environ.get("CAIRN_DB_BACKUP_KEEP", "3") or 3))
-DB_BACKUP_DIR = os.environ.get("CAIRN_DB_BACKUP_DIR") or os.path.join(os.path.dirname(DB) or ".", "backups")
 
 def _db_backup_once(force=False):
     """Write today's snapshot if it isn't there yet. Returns the path written, or None.
