@@ -16,7 +16,7 @@ Env: CAIRN_API_URL, CAIRN_API_TOKEN, CAIRN_AGENT_NAME, CAIRN_TARGETS, CAIRN_CAN_
      CAIRN_INTERVAL, CAIRN_DRYRUN(0/1), CAIRN_ACTION_TIMEOUT
 Run: agent.py [--once]
 """
-import base64, gzip, json, os, signal, socket, sys, time, urllib.request, urllib.error
+import base64, gzip, json, os, signal, socket, sys, time, urllib.request, urllib.error, urllib.parse
 from pathlib import Path
 
 HOSTNAME = socket.gethostname().split(".")[0]   # source-server namespace for cairn/<host>/<dataset>
@@ -130,6 +130,8 @@ def do_report(cfg):
     resp = api_call("POST", "/api/v1/backup/report",
                     {"agent": NAME, "ts": int(time.time()), "can_execute": CAN_EXEC,
                      "interval": INTERVAL, "version": VERSION, "hostname": HOSTNAME, "statuses": items}) or {}
+    for x in resp.get("refused") or []:
+        print(f"  NOT MONITORED: the server refused target {x.get('name')!r}: {x.get('why')}. Rename it in targets.yaml")
     return len(items), bool(resp.get("update"))
 
 def self_update():
@@ -265,6 +267,47 @@ def _reap_detached():
         _cleanup_job(rec); _jobs_del(iid)
         print(f"  reap: job {iid} {rec.get('removable')} backup-now -> {'ok' if ok else 'FAIL'} (rc={rc})")
 
+def _removable_links(removable):
+    """This agent's confirmed links on a drive. The names are escaped: a drive may be called "My disk"."""
+    q = urllib.parse.urlencode({"agent": NAME, "removable": removable})
+    return (api_call("GET", f"/api/v1/backup/agent/removable-links?{q}") or {}).get("links") or []
+
+def _backup_script(t, jobs, skipped_enc, opts, jcur):
+    """The shell script of a real backup-now: (text, [{name, stamp}]). Dataset names come over the API
+    and an error can quote a folder, so everything printed goes through say(), as one quoted word."""
+    q = C.shlex.quote
+    say = lambda text: f"printf '%s\\n' {q(text)}"     # not echo: sh's echo rewrites backslashes
+    sl = ['ok=1']; ds_stamps = []
+    _pre = C.hook_shell(t, "pre", "backup-now")
+    _post_skip = C.hook_shell(t, "post", "backup-now", "skipped")
+    if _pre:   # a failed pre_cmd skips the copy; post_cmd still runs to release what pre held
+        sl.append(f'if ! {_pre}; then echo "pre_cmd FAILED - backup skipped"; '
+                  f'{(_post_skip + "; ") if _post_skip else ""}exit 1; fi')
+    for _ds in skipped_enc:
+        sl.append(say(f"{_ds}: SKIPPED (encrypted dataset - refusing plaintext copy to removable)"))
+    for ds, jt, have_src in jobs:
+        label = ds or "source"
+        if not have_src:
+            sl.append(say(f"{label}: FAIL (source not on this agent)") + "; ok=0"); continue
+        cmd, err = C.build_command("backup-now", jt, opts)
+        if err:
+            sl.append(say(f"{label}: FAIL ({err})") + "; ok=0"); continue
+        dest = C._removable_dest(jt); stamp = os.path.join(dest, ".cairn-lastbackup") if dest else None
+        sl.append(say(f"=== {label} ==="))
+        sl.append(f'{say(label)} > {q(jcur)}')   # which dataset is copying NOW
+        if stamp:
+            sl.append(f'if {C.shlex.join(cmd)}; then date +%s > {q(stamp)}; else ok=0; fi')
+            if ds:
+                ds_stamps.append({"name": ds, "stamp": stamp})
+        else:
+            sl.append(f'{C.shlex.join(cmd)} || ok=0')
+    _post = C.hook_shell(t, "post", "backup-now", '"$r"')
+    if _post:  # always runs after the copies, told whether they succeeded
+        sl.append('if [ "$ok" = 1 ]; then r=ok; else r=fail; fi')
+        sl.append(f'{_post} || {{ echo "post_cmd FAILED"; ok=0; }}')
+    sl.append('[ "$ok" = 1 ]')   # the script's exit code = overall success
+    return "\n".join(sl), ds_stamps
+
 def _cleanup_job(rec):
     out = rec.get("out")
     for f in (out, (out + ".sh") if out else None, rec.get("done"), rec.get("cur")):
@@ -387,8 +430,8 @@ def do_execute(cfg):
                 api_call("POST", f"/api/v1/backup/intents/{iid}/result",
                          {"ok": False, "output": f"drive not attached/mounted at {pr['mount']}"}); continue
             ds = opts.get("dataset") or ""; tier = opts.get("tier") or "census"
-            lr = api_call("GET", f"/api/v1/backup/agent/removable-links?agent={NAME}&removable={target}") or {}
-            link = next((L for L in (lr.get("links") or []) if L["dataset"] == ds), None)
+            links = _removable_links(target)
+            link = next((L for L in links if L["dataset"] == ds), None)
             sub = (link or {}).get("dest_subpath") or opts.get("dest_subpath") or ""
             srcp = {d["name"]: d["path"] for d in _dataset_paths(cfg)}.get(ds)
             if not srcp or not sub:
@@ -445,8 +488,8 @@ def do_execute(cfg):
                          {"ok": False, "output": f"drive not attached/mounted rw at {pr['mount']}"}); continue
             ds = opts.get("dataset") or ""
             dmap = {d["name"]: d for d in _dataset_paths(cfg)}
-            lr = api_call("GET", f"/api/v1/backup/agent/removable-links?agent={NAME}&removable={target}") or {}
-            link = next((L for L in (lr.get("links") or []) if L["dataset"] == ds), None)
+            links = _removable_links(target)
+            link = next((L for L in links if L["dataset"] == ds), None)
             if not link or ds not in dmap:
                 api_call("POST", f"/api/v1/backup/intents/{iid}/result",
                          {"ok": False, "output": f"no confirmed link for dataset '{ds}'"}); continue
@@ -481,8 +524,7 @@ def do_execute(cfg):
                 api_call("POST", f"/api/v1/backup/intents/{iid}/result",
                          {"ok": False, "output": f"{pr['mount']} is mounted READ-ONLY - remount rw to back up"})
                 print(f"  intent {iid} {target} backup-now -> SKIP (read-only)"); continue
-            lr = api_call("GET", f"/api/v1/backup/agent/removable-links?agent={NAME}&removable={target}") or {}
-            links = lr.get("links") or []
+            links = _removable_links(target)
             # per-dataset link jobs, or a single fallback job from the target's own source/dest_subpath
             _dp = _dataset_paths(cfg)
             dsmap = {d["name"]: d["path"] for d in _dp}
@@ -536,36 +578,8 @@ def do_execute(cfg):
             # by _reap_detached (survives an agent restart - the registry is on disk).
             sd = C._cairn_state_dir(); jout = os.path.join(sd, f"job-{iid}.out"); jdone = os.path.join(sd, f"job-{iid}.done")
             jcur = os.path.join(sd, f"job-{iid}.cur")   # current-dataset marker (reaper reads it for the label)
-            sl = ['ok=1']; ds_stamps = []
-            _pre = C.hook_shell(t, "pre", "backup-now")
-            _post_skip = C.hook_shell(t, "post", "backup-now", "skipped")
-            if _pre:   # a failed pre_cmd skips the copy; post_cmd still runs to release what pre held
-                sl.append(f'if ! {_pre}; then echo "pre_cmd FAILED - backup skipped"; '
-                          f'{(_post_skip + "; ") if _post_skip else ""}exit 1; fi')
-            for _ds in skipped_enc:
-                sl.append(f'echo {C.shlex.quote(_ds + ": SKIPPED (encrypted dataset - refusing plaintext copy to removable)")}')
-            for ds, jt, have_src in jobs:
-                label = ds or "source"
-                if not have_src:
-                    sl.append(f'echo "{label}: FAIL (source not on this agent)"; ok=0'); continue
-                cmd, err = C.build_command("backup-now", jt, opts)
-                if err:
-                    sl.append(f'echo "{label}: FAIL ({err})"; ok=0'); continue
-                dest = C._removable_dest(jt); stamp = os.path.join(dest, ".cairn-lastbackup") if dest else None
-                sl.append(f'echo "=== {label} ==="')
-                sl.append(f'echo {C.shlex.quote(label)} > {C.shlex.quote(jcur)}')   # which dataset is copying NOW
-                if stamp:
-                    sl.append(f'if {C.shlex.join(cmd)}; then date +%s > {C.shlex.quote(stamp)}; else ok=0; fi')
-                    if ds:
-                        ds_stamps.append({"name": ds, "stamp": stamp})
-                else:
-                    sl.append(f'{C.shlex.join(cmd)} || ok=0')
-            _post = C.hook_shell(t, "post", "backup-now", '"$r"')
-            if _post:  # always runs after the copies, told whether they succeeded
-                sl.append('if [ "$ok" = 1 ]; then r=ok; else r=fail; fi')
-                sl.append(f'{_post} || {{ echo "post_cmd FAILED"; ok=0; }}')
-            sl.append('[ "$ok" = 1 ]')   # the script's exit code = overall success
-            pid = C.spawn_detached("\n".join(sl), jout, jdone)
+            script, ds_stamps = _backup_script(t, jobs, skipped_enc, opts, jcur)
+            pid = C.spawn_detached(script, jout, jdone)
             _jobs_add(iid, {"removable": target, "out": jout, "done": jdone, "cur": jcur, "nlinks": len(jobs),
                             "datasets": ds_stamps, "started": int(time.time()), "log": C._removable_log_path(t)})
             print(f"  intent {iid} {target} backup-now -> DETACHED pid={pid} ({len(jobs)} dataset(s))")
@@ -692,9 +706,9 @@ def _drill_target(cfg, t, opts=None, manual=False):
         res = D.drill_zfs(t, avoid)
         _post_drill("zfs", t["name"], res, manual=manual)
         return [(t.get("dest") or t["name"], res)]
-    lr = api_call("GET", f"/api/v1/backup/agent/removable-links?agent={NAME}&removable={t['name']}") or {}
+    links = _removable_links(t['name'])
     srcp = {d["name"]: d["path"] for d in _dataset_paths(cfg)}
-    for L in lr.get("links") or []:
+    for L in links:
         if opts.get("dataset") and L["dataset"] != opts["dataset"]:
             continue
         res = D.drill_removable(t, L.get("dest_subpath"), srcp.get(L["dataset"]), avoid)

@@ -395,6 +395,9 @@ def check_targets_cfg(r, cfg, path):
             r.fail(f"{where} has no name (the agent stops reporting on a missing name or type)")
             continue
         where = f"'{name}'"
+        if C.name_error(name):
+            r.warn(f"{where}: {C.name_error(name)}: the server keeps a name it already has, but refuses a new one",
+                   "rename it in targets.yaml, unless its card is already on the dashboard")
         if name in seen:
             r.fail(f"{where} is defined twice (targets[{seen[name]}] and targets[{i}]): the second overwrites the first")
         seen[name] = i

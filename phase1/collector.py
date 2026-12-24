@@ -1175,6 +1175,20 @@ def removable_write_state(t, **kw):
     except OSError:
         pass
 
+def name_error(name, shell=False):
+    """Why a NEW target name is not acceptable, or None: quotes and control characters (line breaks
+    included) end up in HTML, mail headers and commands, and no name needs them. shell=True also refuses
+    what a shell gives a meaning, for a dataset name typed into a link. Callers let a name that is
+    already stored through: refusing one would quietly stop watching it."""
+    name = str(name)
+    if any(ord(c) < 32 or 127 <= ord(c) < 160 or c in "\u2028\u2029" for c in name):
+        return "the name has a control character"
+    if any(c in "\"'`" for c in name):
+        return "the name has a quote in it"
+    if shell and any(c in "$\\;|&<>" for c in name):
+        return "the name has a shell character in it ($ \\ ; | & < >)"
+    return None
+
 def subpath_error(sub):
     """Why a link's folder (a drive-relative path that arrives over the API) is not acceptable, or
     None. Pure text check, shared by the API (which has no drive to look at): no absolute path, no

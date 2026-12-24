@@ -52,7 +52,7 @@ read from here and from `defaults`: a `scrub_warn_d` / `scrub_crit_d` set on a t
 
 | Key | Required | Meaning |
 | --- | --- | --- |
-| `name` | yes | Unique per agent. The dashboard card name, the intent target, and the join key for pairing, removable links and the vault pull (see below). |
+| `name` | yes | Unique per agent. No quotes (`'`, `"`, backtick) or control characters: a new target named that way is refused and not monitored, and the dashboard, an alert and the agent's log say so. A name the server already has keeps working. The dashboard card name, the intent target, and the join key for pairing, removable links and the vault pull (see below). |
 | `type` | yes | One of the types below. An unknown type reports UNKNOWN "unknown type". |
 | `tier` | no | A label. Only `tier: A` on a `zfs-repl` target does anything: it puts that dataset in the 3-2-1 scorecard. Other values are a badge. |
 | `location` | no | `offsite` on a `zfs-repl` counts that copy as off-site in the scorecard. `removable` is the default shown on removable cards. Otherwise a label. |
