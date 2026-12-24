@@ -408,3 +408,9 @@ def test_version_drift_is_tagged_so_the_banner_skips_it():
     f = _fleet("dr-behind")
     assert [x["kind"] for x in f if "runs 0.0.1" in x["problem"]] == ["version"]
     assert all(x["kind"] == "config" for x in f if "runs 0.0.1" not in x["problem"])
+
+
+def test_a_name_the_server_would_refuse_is_flagged(capsys):
+    r = doctor.Report()
+    good = doctor.check_targets_cfg(r, {"targets": [{"name": "Mum's disk", "type": "zfs-local", "source": "t/m"}]}, "x")
+    assert len(good) == 1 and r.count("WARN") == 1 and r.count("FAIL") == 0

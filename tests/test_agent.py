@@ -121,3 +121,48 @@ def test_reap_posts_progress_for_running_job(monkeypatch, tmp_path):
     assert prog[0]["pct"] == 45 and prog[0]["eta"] == "0:12:34"
     assert prog[0]["label"] == "mcz/Pics" and prog[0]["total"] == 2
     assert "8" in agent._jobs_load()      # still running, still tracked
+
+
+# ---- names in the detached backup script are text, never shell ------------------------------------
+HOSTILE = ["$(touch PWNED)", "`touch PWNED`", '"; touch PWNED; echo "', "'; touch PWNED; '", "a\ntouch PWNED",
+           "Mum's disk", "back\\cslash", "Photos (old) & more"]
+
+
+def _run_script(tmp_path, jobs, skipped=()):
+    import subprocess
+    text, stamps = agent._backup_script({"name": "usb", "type": "removable"}, jobs, list(skipped), {},
+                                        str(tmp_path / "cur"))
+    p = subprocess.run(["sh", "-c", text], cwd=tmp_path, capture_output=True, text=True, timeout=20)
+    assert not (tmp_path / "PWNED").exists(), text
+    return p, stamps
+
+
+def test_a_dataset_name_never_runs_in_the_backup_script(monkeypatch, tmp_path):
+    monkeypatch.setattr(agent.C, "build_command", lambda *a: (["true"], None))   # no rsync, no drive
+    monkeypatch.setattr(agent.C, "_removable_dest", lambda t: str(tmp_path))
+    for name in HOSTILE:
+        p, stamps = _run_script(tmp_path, [(name, {}, True)], skipped=[name])
+        assert p.returncode == 0 and p.stderr == "", name
+        assert f"=== {name} ===\n" in p.stdout and f"{name}: SKIPPED" in p.stdout
+        assert (tmp_path / "cur").read_text() == name + "\n"      # the progress label is the plain name
+        assert [d["name"] for d in stamps] == [name]
+
+
+def test_a_failure_line_never_runs_either(monkeypatch, tmp_path):
+    for name in HOSTILE:
+        p, _ = _run_script(tmp_path, [(name, {}, False)])
+        assert p.returncode == 1 and f"{name}: FAIL (source not on this agent)\n" in p.stdout
+        # the reason can quote a folder name, so it is text too
+        monkeypatch.setattr(agent.C, "build_command", lambda *a, n=name: (None, f"bad folder {n}"))
+        p, _ = _run_script(tmp_path, [("ok", {}, True)])
+        assert p.returncode == 1 and f"ok: FAIL (bad folder {name})\n" in p.stdout
+
+
+def test_a_drive_name_is_escaped_in_the_links_request(monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+    seen = []
+    monkeypatch.setattr(agent, "api_call", lambda m, p, b=None: seen.append((m, p)) or {"links": [1]})
+    monkeypatch.setattr(agent, "NAME", "home box")
+    assert agent._removable_links("Mum's disk & co") == [1]
+    assert " " not in seen[0][1]      # urllib refuses a URL with a space in it
+    assert parse_qs(urlsplit(seen[0][1]).query) == {"agent": ["home box"], "removable": ["Mum's disk & co"]}

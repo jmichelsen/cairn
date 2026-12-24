@@ -1628,6 +1628,7 @@ def _all_clear(conn, now=None):
     unusual = [f"{ds}: {f['title']}" for (_, ds), f in sorted(_CHURN.items())]
     probs = [_one_line(p) for p in
              allclear.problems(now, agents, targets, pair_views, paired, copies, gone, unusual, _in_words)]
+    probs += [f"{_one_line(x['name'])}: not monitored, {x['why']}" for _, v in sorted(_REFUSED_NAMES.items()) for x in v]
     title, body = allclear.message(now, 6 if ALL_CLEAR_DAY is None else ALL_CLEAR_DAY, targets, probs, copies,
                                    [t["name"] for t in hidden], _in_words)
     return {"clear": not probs, "title": title, "body": body, "problems": probs}
@@ -1862,6 +1863,10 @@ def fleet_doctor(conn, now=None):
             else:
                 add("WARN", st["name"], None, f"agent '{st['name']}' runs {v}, newer than the server ({sv})",
                     "rebuild the API on its host: git pull, then `podman compose up -d --build api`", "version")
+    for ag, names in sorted(_REFUSED_NAMES.items()):
+        for x in names:
+            add("WARN", ag, _one_line(x["name"]), f"this target is not monitored: {x['why']}",
+                f"rename it in {ag}'s targets.yaml, without quotes or control characters")
     rows = latest_status(conn)
     repl = [r for r in rows if r["type"] == "zfs-repl"]
     local = [r for r in rows if r["type"] == "zfs-local"]
@@ -1990,6 +1995,35 @@ def _removable_link_fallback(conn, agent, s, now):
     s["detail_json"] = json.dumps(d)
 
 
+# Targets refused by name in each agent's latest report: {agent: [{name, why}]}. In memory, since every
+# report states it afresh. A refused target is not watched, so the fleet check and the all-clear say so.
+_REFUSED_NAMES = {}
+
+def _refuse_names(conn, agent, statuses):
+    """The statuses to store. A NEW name with a quote or control character is left out and noted; one
+    that is already stored (under any agent, on or off) stays, or a drive would drop off the board."""
+    keep, refused = [], []
+    for s in statuses:
+        name = s.get("name")
+        why = _cmd.name_error(name) if name else None
+        if why and not conn.execute("SELECT 1 FROM targets WHERE name=?", (name,)).fetchone():
+            refused.append({"name": name, "why": why})
+        else:
+            keep.append(s)
+    if refused:
+        _REFUSED_NAMES[agent] = refused
+    else:
+        _REFUSED_NAMES.pop(agent, None)
+    return keep, refused
+
+def _link_name_error(conn, dataset):
+    """Why a link can't be made for this dataset name, or None. A name Cairn already stores is fine."""
+    why = _cmd.name_error(dataset, shell=True)
+    if why and (conn.execute("SELECT 1 FROM targets WHERE name=?", (dataset,)).fetchone() or conn.execute(
+            "SELECT 1 FROM removable_links WHERE dataset=? AND confirmed=1", (dataset,)).fetchone()):
+        return None
+    return why
+
 @app.post("/api/v1/backup/report")
 async def report(request: Request):
     """An agent reports its host's status. Upserts targets (ownership = reporting agent) +
@@ -2015,6 +2049,12 @@ async def report(request: Request):
     alerts = []
     with db() as conn:
         _note_host_conflict(conn, agent, hostname, now)
+        statuses, refused = _refuse_names(conn, agent, statuses)
+        if refused:
+            alerts.append(("WARN", f"{agent}: {len(refused)} target(s) refused",
+                           f"[{agent}] not monitored until renamed in targets.yaml: "
+                           + "; ".join(f"{_one_line(x['name'])} ({x['why']})" for x in refused),
+                           f"cairn-refused-names-{agent}", {}))
         acks = {a["target"]: a for a in conn.execute("SELECT target,sig,ts FROM acks").fetchall()}
         drills = _drill_summary(conn, agent)
         conn.execute("""INSERT INTO agents(name,can_execute,last_report_ts,report_interval,agent_version,hostname)
@@ -2108,7 +2148,7 @@ async def report(request: Request):
         _reap_agents(conn, now)   # dead-man's-switch: alert on any OTHER agent gone silent
     for sev, title, body, key, kw in alerts:
         dispatch_alert(sev, title, body, key, **kw)
-    return {"ok": True, "ingested": len(statuses), "update": do_update}
+    return {"ok": True, "ingested": len(statuses), "refused": refused, "update": do_update}
 
 @app.get("/api/v1/backup/intents")
 def poll_intents(agent: str):
@@ -2379,6 +2419,8 @@ def _link_suggest(conn, agent, removable, suggestions, now):
         sub = (s.get("subpath") or s.get("dest_subpath") or "").strip("/")
         if not ds or not sub or _cmd.subpath_error(s.get("subpath") or s.get("dest_subpath")):
             continue          # a folder that would leave the drive is never stored, even as a suggestion
+        if _link_name_error(conn, ds):
+            continue
         keep.add(ds)
         meta = json.dumps({"census": s["census"]}) if s.get("census") else None
         conn.execute(
@@ -2615,6 +2657,8 @@ async def removable_links_confirm(request: Request):
                                (int(body["id"]),)).fetchone()
             if row and _cmd.subpath_error(row["dest_subpath"]):
                 raise HTTPException(400, _cmd.subpath_error(row["dest_subpath"]))
+            if row and _link_name_error(conn, row["dataset"]):
+                raise HTTPException(400, _link_name_error(conn, row["dataset"]))
             if row and _dataset_encrypted(conn, row["dataset"]) and not allow_plaintext:
                 raise HTTPException(409, ENC_REMOVABLE_MSG.format(ds=row["dataset"]))
             conn.execute("UPDATE removable_links SET confirmed=1, updated_ts=?, "
@@ -2631,6 +2675,8 @@ async def removable_links_confirm(request: Request):
             raise HTTPException(400, "removable and dataset (or id) required")
         if _cmd.subpath_error(dest):      # before any strip("/"): '/etc' is refused, not turned into 'etc'
             raise HTTPException(400, _cmd.subpath_error(dest))
+        if _link_name_error(conn, dataset):
+            raise HTTPException(400, _link_name_error(conn, dataset))
         if _dataset_encrypted(conn, dataset) and not allow_plaintext:
             raise HTTPException(409, ENC_REMOVABLE_MSG.format(ds=dataset))
         agent = (body.get("agent") or "").strip() or _removable_agent(conn, removable)

@@ -161,7 +161,10 @@ def test_only_an_admin_sets_or_reads_it():
 
 
 def test_hostile_names_and_places_stay_text():
-    w = _web(); _report("p10", False, name=EVIL)
+    w = _web()
+    with api.db() as conn:            # stored before such names were refused, so it still reports
+        conn.execute("INSERT INTO targets(name,type,agent,enabled) VALUES(?,'removable','p10',1)", (EVIL,)); conn.commit()
+    _report("p10", False, name=EVIL)
     evil = EVIL[:80]
     assert _put(w, "p10", evil, name=EVIL).status_code == 200
     assert _assert_inert(_card("p10", name=EVIL)) > 0

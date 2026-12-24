@@ -1004,3 +1004,77 @@ def test_detached_removable_without_link_stays_never_backed_up():
     _report([_rem("seagate-none")], now)
     sev, d = _latest_detail("seagate-none")
     assert sev == "OK" and d["reasons"] == ["detached · never backed up by cairn"]
+
+
+# ---- names: new ones with quotes or control characters are refused, stored ones keep working --------
+BAD_NAMES = ["Mum's disk", 'a"b', "a`b", "a\nb", "a\x00b", "a\x7fb", "a\x85b", "a\u2028b"]
+
+
+def _report_names(agent, *names, **kw):
+    import asyncio
+    return asyncio.run(api.report(_req("/api/v1/backup/report", "POST", {}, json.dumps(
+        {"agent": agent, "statuses": [{"name": n, "type": "zfs-local", "severity": "OK", **kw}
+                                      for n in names]}).encode())))
+
+
+def _enabled(agent):
+    with api.db() as conn:
+        return {r["name"] for r in conn.execute("SELECT name FROM targets WHERE agent=? AND enabled=1", (agent,))}
+
+
+def test_a_new_target_name_with_a_quote_or_control_character_is_refused(monkeypatch):
+    sent = []
+    monkeypatch.setattr(api, "dispatch_alert", lambda *a, **k: sent.append(a))
+    res = _report_names("nm1", "good", "Photos (old) & more", *BAD_NAMES)
+    assert res["ok"] and res["ingested"] == 2 and [x["name"] for x in res["refused"]] == BAD_NAMES
+    assert _enabled("nm1") == {"good", "Photos (old) & more"}
+    # not silent: one alert, a finding on the dashboard, and no all-clear while it lasts
+    assert len(sent) == 1 and sent[0][0] == "WARN" and "Mum's disk" in sent[0][2]
+    with api.db() as conn:
+        found = [f for f in api.fleet_doctor(conn) if f["agent"] == "nm1" and "not monitored" in f["problem"]]
+        assert len(found) == len(BAD_NAMES)
+        assert any("Mum's disk" in p for p in api._all_clear(conn)["problems"])
+    # renamed in targets.yaml: all of it goes away with the next report
+    assert _report_names("nm1", "good")["refused"] == []
+    with api.db() as conn:
+        assert not [f for f in api.fleet_doctor(conn) if f["agent"] == "nm1" and "not monitored" in f["problem"]]
+
+
+def test_a_stored_name_with_a_quote_keeps_reporting():
+    with api.db() as conn:
+        for n, on in (("Mum's disk", 1), ("Dad's disk", 0)):       # off = not reported for a while
+            conn.execute("INSERT INTO targets(name,type,agent,enabled) VALUES(?,'zfs-local','nm2',?)", (n, on))
+        conn.commit()
+    assert _report_names("nm2", "Mum's disk", "Dad's disk")["refused"] == []
+    assert _enabled("nm2") == {"Mum's disk", "Dad's disk"}
+    # the same target moved to another agent is still a stored name
+    assert _report_names("nm3", "Mum's disk")["refused"] == []
+
+
+def test_a_number_as_a_name_still_works():
+    assert _report_names("nm4", 2024)["refused"] == [] and _enabled("nm4") == {"2024"}
+
+
+def test_a_link_refuses_shell_characters_in_a_new_dataset_name():
+    from fastapi import HTTPException
+    with api.db() as conn:
+        conn.execute("INSERT INTO targets(name,type,agent,enabled) VALUES('usbN','removable','nm5',1)")
+        conn.execute("INSERT INTO targets(name,type,agent,enabled) VALUES('Kid''s $tuff','zfs-local','nm5',1)")
+        api._link_confirm(conn, "nm5", "usbN", "old$link", "cairn/old", 1)
+        lid = conn.execute("INSERT INTO removable_links(agent,removable,dataset,dest_subpath,confirmed,updated_ts) "
+                           "VALUES('nm5','usbN','$(id)','cairn/id',0,1) RETURNING id").fetchone()[0]
+        conn.commit()
+    for body in [{"id": lid}] + [{"removable": "usbN", "dataset": d, "dest_subpath": "cairn/x"} for d in
+                                 ("$(id)", "`id`", 'a"b', "a'b", "a;b", "a|b", "a&b", "a<b", "a>b", "a\\b", "a\nb")]:
+        try:
+            _post_link(body)
+            raise AssertionError(f"accepted {body}")
+        except HTTPException as e:
+            assert e.status_code == 400, body
+    # already stored, as a target or as a confirmed link: still fine
+    assert _post_link({"removable": "usbN", "dataset": "Kid's $tuff", "dest_subpath": "cairn/kid"})["ok"]
+    assert _post_link({"removable": "usbN", "dataset": "old$link", "dest_subpath": "cairn/old"})["ok"]
+    with api.db() as conn:
+        api._link_suggest(conn, "nm5", "usbN", [{"dataset": "$(id)", "subpath": "a"}, {"dataset": "fine", "subpath": "b"},
+                                                {"dataset": "Kid's $tuff", "subpath": "c"}], 5)
+        assert {L["dataset"] for L in api._links_for(conn, removable="usbN")} == {"fine", "Kid's $tuff", "old$link"}
