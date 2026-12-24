@@ -552,6 +552,12 @@ next to `cairn.db`), checks it, and keeps the newest `CAIRN_DB_BACKUP_KEEP` (def
 file-level backup at that folder: copying the live `cairn.db` mid-write can give a torn file. The
 snapshot is skipped, with a log line, when free space is under twice the database size.
 
+The first start of a new version also copies the database, before it changes any table, to
+`pre-upgrade-<old>-to-<new>.db` in the same folder, and keeps the newest `CAIRN_UPGRADE_SNAPSHOT_KEEP`
+(default 2, `0` disables). The dashboard is down while it copies and checks: about half a minute for 4 GB on
+an SSD. If the copy can't be made (same free space rule), cairn still starts and says so. To check, without
+a login: `upgrade_snapshot` in `GET /api/v1/identify`, where `status` is `ok`, `skipped`, `failed` or `off`.
+
 Restore: stop cairn, copy a snapshot over `cairn.db`, delete `cairn.db-wal` and `cairn.db-shm` if
 present, start cairn.
 
