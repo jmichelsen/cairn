@@ -375,9 +375,10 @@ async def https_and_headers(request: Request, call_next):
 
 LOGIN_HTML = """<!doctype html><meta charset=utf-8><title>Cairn login</title>
 <link rel=icon href=/favicon.svg type=image/svg+xml><link rel=icon href=/favicon.ico sizes=any>
-<style>body{font:15px system-ui,sans-serif;display:grid;place-items:center;height:90vh;margin:0}
+<style>:root{color-scheme:light dark}
+body{font:15px system-ui,sans-serif;display:grid;place-items:center;height:90vh;margin:0}
 form{display:grid;gap:.6rem;width:280px} input,button{padding:.5rem;font-size:1rem}
-h2{margin:0 0 .2rem} details{font-size:.9rem;color:#555} details input{margin-top:.5rem;width:100%;box-sizing:border-box}
+h2{margin:0 0 .2rem} details{font-size:.9rem;color:GrayText} details input{margin-top:.5rem;width:100%;box-sizing:border-box}
 button{cursor:pointer}</style>
 <form method=post action=/login><h2>Cairn</h2>
 <input name=username placeholder=username autocomplete=username autofocus>
@@ -3381,7 +3382,13 @@ LOG_PAGE = """
       Reads are listed only when slow or failed. Kept on this server only.</p>
     <div id=log>Loading&hellip;</div>
   </div>
-  <style>.logwrap{max-width:1100px;margin:0 auto;padding:8px 18px 40px}.lognote{color:var(--mut,#888)}
+  <style>.logwrap{max-width:1100px;margin:0 auto;padding:8px 18px 40px;
+    --card:var(--surf);--muted:var(--mut);--bad:var(--crit);
+    --bad-bg:color-mix(in srgb,var(--crit) 16%,var(--surf));--warn-bg:color-mix(in srgb,var(--warn) 16%,var(--surf));
+    --radius:10px;color:var(--ink)}
+  .logwrap input,.logwrap select,.logwrap button{background:var(--surf);color:var(--ink);border:1px solid var(--line);
+    border-radius:6px;padding:5px 8px;font:inherit}
+  .logwrap a{color:var(--acc)}.lognote{color:var(--mut,#888)}
   __CSS__</style>
   <script>__JS__</script>
   <script>
