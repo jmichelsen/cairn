@@ -1078,3 +1078,21 @@ def test_a_link_refuses_shell_characters_in_a_new_dataset_name():
         api._link_suggest(conn, "nm5", "usbN", [{"dataset": "$(id)", "subpath": "a"}, {"dataset": "fine", "subpath": "b"},
                                                 {"dataset": "Kid's $tuff", "subpath": "c"}], 5)
         assert {L["dataset"] for L in api._links_for(conn, removable="usbN")} == {"fine", "Kid's $tuff", "old$link"}
+
+
+def test_scorecard_counts_each_fresh_drive_in_rotation_as_a_copy():
+    now = int(time.time())
+    _seed_repl("PicsR", "mcz/mclife/PicsR", "vault/PicsR")
+    with api.db() as conn:
+        for d in ("rotA", "rotB"):
+            api._link_confirm(conn, "local", d, "PicsR", "PicsR", now)
+        conn.execute("UPDATE removable_links SET last_backup_ts=? WHERE dataset='PicsR'", (now,))
+        conn.commit()
+    card = {c["name"]: c for c in api.scorecard()["cards"]}["PicsR"]
+    assert card["copies"] == 4 and card["media"] == 4 and card["removable_drives"] == 2
+    with api.db() as conn:      # one goes stale: only the fresh drive counts
+        conn.execute("UPDATE removable_links SET last_backup_ts=? WHERE removable='rotB'",
+                     (now - (api.REMOVABLE_STALE_D + 5) * api.DAY,))
+        conn.commit()
+    card = {c["name"]: c for c in api.scorecard()["cards"]}["PicsR"]
+    assert card["copies"] == 3 and card["removable_drives"] == 1

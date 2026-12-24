@@ -1213,13 +1213,12 @@ def scorecard():
         # but only while FRESH (a shelved backup is only as good as its last sync). Detached is fine;
         # stale is not. Keep the freshest link per dataset name.
         now = int(time.time())
-        removable_fresh = {}
-        for L in conn.execute("SELECT dataset,last_backup_ts,verify_ts FROM removable_links WHERE confirmed=1").fetchall():
+        removable_fresh = {}   # dataset name -> {(agent, drive): (fresh, stamp)}: every drive is its own copy
+        for L in conn.execute("SELECT agent,removable,dataset,last_backup_ts,verify_ts FROM removable_links "
+                              "WHERE confirmed=1").fetchall():
             lb = max(L["last_backup_ts"] or 0, L["verify_ts"] or 0)   # a sync OR a content-verify = known-good
             fresh = bool(lb) and (now - lb) <= REMOVABLE_STALE_D * DAY
-            cur = removable_fresh.get(L["dataset"])
-            if cur is None or lb > cur[1]:
-                removable_fresh[L["dataset"]] = (fresh, lb)
+            removable_fresh.setdefault(L["dataset"], {})[(L["agent"], L["removable"])] = (fresh, lb)
         drives_away = _datasets_away(conn, now)      # on a drive that is kept somewhere else
         drills = _drill_summary(conn)
     tiera = [r for r in rows if r["type"] == "zfs-repl" and (r["tier"] == "A")]
@@ -1247,23 +1246,25 @@ def scorecard():
             if far:
                 offsite = 1
         copies = media = len(pools)
-        rem = None                          # freshest confirmed removable across any name in the group
+        drives = {}                         # confirmed removable drives holding any name in the group
         for r in group:
-            cand = removable_fresh.get(r["name"])
-            if cand and (rem is None or cand[1] > rem[1]):
-                rem = cand
-        if rem and rem[0]:                  # confirmed + fresh removable copy: one more copy, on new medium
-            copies += 1; media += 1
+            for k, v in removable_fresh.get(r["name"], {}).items():
+                if k not in drives or v[1] > drives[k][1]:
+                    drives[k] = v
+        nfresh = sum(1 for v in drives.values() if v[0])   # two drives in rotation are two copies
+        copies += nfresh; media += nfresh
+        rem = (nfresh > 0, 0) if drives else None
         away = any((r.get("agent") or "", r["name"]) in drives_away for r in group)
         if away:                            # that copy is the off-site one, or a second one beside a vault's
             offsite += 1
         card = dict(name=rep["name"], copies=copies, media=media, onsite=copies - offsite,
-                    offsite=offsite, removable=bool(rem and rem[0]),
+                    offsite=offsite, removable=bool(rem and rem[0]), removable_drives=nfresh,
                     pass_321=(copies >= 3 and media >= 2 and offsite >= 1),
                     note="")
         if rem and rem[0]:
             card["note"] = ("includes a removable copy, kept off-site" if away
-                            else "includes a removable 2nd-media copy")
+                            else "includes a removable 2nd-media copy") if nfresh == 1 else \
+                f"includes {nfresh} removable copies, one per drive" + (" (one kept off-site)" if away else "")
         elif rem and not rem[0]:
             card["note"] = "removable copy is STALE - re-sync the external drive"
         elif offsite == 0:
