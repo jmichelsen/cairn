@@ -1571,10 +1571,13 @@ def _digest_flush_once():
     except OSError:
         pass
     try:
-        subprocess.run(["bash", NOTIFY_SH, "--flush-digest"], env=dict(os.environ), timeout=60)
+        r = subprocess.run(["bash", NOTIFY_SH, "--flush-digest"], env=dict(os.environ), timeout=60)
+        ok = r.returncode == 0   # notify.sh exits 0 on sent OR empty spool, non-zero when the send failed
     except Exception:
-        pass
-    try:   # stamp regardless of whether the spool had anything - one flush attempt per day
+        ok = False
+    if not ok:
+        return   # no stamp: the next tick retries (notify.sh restored the spool), so it isn't a day late
+    try:   # stamp once the flush succeeded, whether or not the spool had anything
         os.makedirs(STATE_DIR, exist_ok=True)
         with open(stamp, "w") as f:
             f.write(today)
