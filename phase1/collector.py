@@ -1276,7 +1276,9 @@ def _removable_last_backup(t, pr):
             except (OSError, ValueError):
                 pass
         if stamps:
-            last = max(stamps)
+            # A linked folder outside cairn/ isn't in the list above; the agent noted its date on the host
+            # when the backup ended, so an older stamp from another dataset must not replace it.
+            last = max(stamps + [int(removable_state(t).get("last_backup_ts") or 0)])
             if removable_state(t).get("last_backup_ts") != last:
                 removable_write_state(t, last_backup_ts=last)   # remembered for when the drive is unplugged
             return last
@@ -1367,6 +1369,9 @@ def removable_relocate(mount, from_sub, to_sub):
     if not under(dst):
         return False, "destination escapes the drive"
     if not os.path.isdir(src):
+        if from_sub and dst != mount and os.path.isdir(dst):
+            # moved by an earlier try whose news never reached the server: let it be recorded now
+            return True, f"'{from_sub}' was already moved to '{to_sub}'"
         return False, f"source '{from_sub}' not found on the drive"
     if os.path.exists(dst):
         return False, f"destination '{to_sub}' already exists - not overwriting"

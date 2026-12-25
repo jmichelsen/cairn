@@ -32,6 +32,7 @@ LOG="${NOTIFY_LOG:-/var/log/cairn.log}"
 STATE_DIR="${STATE_DIR:-/var/lib/cairn}"
 SPOOL="$STATE_DIR/digest-spool"
 NOW="$(date +%s)"
+DELIVERED=0; UNDELIVERED=0   # did any channel take this alert; did any refuse it
 SEV="${1:-}"   # provisional - real severity (or --flush-digest) resolved below
 
 log() { printf '%s [notify:%s] %s\n' "$(date '+%F %T')" "$SEV" "$*" >>"$LOG" 2>/dev/null; }
@@ -76,7 +77,7 @@ _transport() {
 send_email() {
   local subj="[cairn:$SEV] $TITLE" body
   body="$(printf '%s - %s\n\n%s\n\n-- cairn @ %s  %s' "$SEV" "$TITLE" "$BODY" "$HOSTN" "$(date '+%F %T %Z')")"
-  if _transport "$subj" "$body"; then log "email sent to $MAIL_TO: $TITLE"; else log "EMAIL FAILED: $TITLE"; fi
+  if _transport "$subj" "$body"; then log "email sent to $MAIL_TO: $TITLE"; DELIVERED=1; else log "EMAIL FAILED: $TITLE"; UNDELIVERED=1; fi
 }
 
 # --- digest spool: hold a notice for the once-daily summary email ---
@@ -84,7 +85,7 @@ spool_digest() {
   mkdir -p "$STATE_DIR" 2>/dev/null
   local flatbody="${BODY//$'\n'/ / }"          # keep each notice on ONE tab-delimited line
   printf '%s\t%s\t%s\t%s\n' "$NOW" "$SEV" "$TITLE" "$flatbody" >>"$SPOOL" 2>/dev/null \
-    && log "digest-spooled: $TITLE" || log "DIGEST SPOOL FAILED: $TITLE"
+    && { log "digest-spooled: $TITLE"; DELIVERED=1; } || { log "DIGEST SPOOL FAILED: $TITLE"; UNDELIVERED=1; }
 }
 
 # --- render the spool into a grouped plaintext body ---
@@ -167,9 +168,9 @@ push_gotify() {
     --form-string "priority=$prio" \
     "${GOTIFY_URL%/}/message" 2>>"$LOG")
   case "$code" in
-    2??) log "gotify pushed: $TITLE" ;;
-    401|403) log "GOTIFY PUSH FAILED (HTTP $code - bad/expired app token): $TITLE" ;;
-    *)   log "GOTIFY PUSH FAILED (HTTP ${code:-000}): $TITLE" ;;
+    2??) log "gotify pushed: $TITLE"; DELIVERED=1 ;;
+    401|403) log "GOTIFY PUSH FAILED (HTTP $code - bad/expired app token): $TITLE"; UNDELIVERED=1 ;;
+    *)   log "GOTIFY PUSH FAILED (HTTP ${code:-000}): $TITLE"; UNDELIVERED=1 ;;
   esac
 }
 
@@ -197,4 +198,10 @@ case "$SEV" in
   INFO) route_email; [ "${NOTIFY_FORCE_GOTIFY:-0}" = "1" ] && push_gotify ;;
   *)    log "unknown severity '$SEV'"; exit 2 ;;
 esac
+
+# Nothing got through: forget the cooldown, so the next time this finding is raised it is sent again. Else a
+# minute without mail would keep a CRIT quiet for hours.
+if [ -n "$KEY" ] && [ "$UNDELIVERED" = 1 ] && [ "$DELIVERED" = 0 ]; then
+  tmp="$(mktemp)"; awk -F'\t' -v k="$KEY" '$1!=k' "$SF" 2>/dev/null >"$tmp"; mv "$tmp" "$SF" 2>/dev/null
+fi
 exit 0

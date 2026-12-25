@@ -53,6 +53,7 @@ async def _lifespan(app):
     _start_db_backup_task()   # nightly consistent SQLite copy for file-level backups (borg etc.)
     _start_churn_task()       # quiet-change alarm (no-op unless CAIRN_CHURN_ALARM=on)
     _start_all_clear_task()   # weekly all-clear message (no-op unless CAIRN_ALL_CLEAR is set)
+    _start_agent_watch_task() # silent agents, also when nothing at all reports
     yield
 
 app = FastAPI(title="Cairn", version="1.0", lifespan=_lifespan)
@@ -1812,9 +1813,38 @@ def agent_states(conn, now=None):
                         server_version=CAIRN_VERSION))
     return out
 
+def _alert_key(conn, agent, name):
+    """The cooldown key of a target's alerts. Two agents may share a target name (a replication pair): each
+    half needs its own, or one half's alert keeps the other's quiet. A name of its own keeps the plain key."""
+    shared = conn.execute("SELECT 1 FROM targets WHERE name=? AND agent<>? AND enabled=1 LIMIT 1",
+                          (name, agent)).fetchone()
+    return f"cairn-{name}@{agent}" if shared else f"cairn-{name}"
+
+AGENT_WATCH_S = 300            # how often silence is looked for when nothing reports at all
+AGENT_WATCH_SETTLE_S = 1200    # after a start, agents get this long to check in before they are judged
+
+def _agent_watch_once():
+    with db() as conn:
+        _reap_agents(conn, int(time.time()))
+
+def _start_agent_watch_task():
+    """Look for silent agents on a timer too. Reports alone can't do it: with one agent, or with all of
+    them silent, no report comes in to notice the silence."""
+    import asyncio
+    async def _loop():
+        loop = asyncio.get_event_loop()
+        await asyncio.sleep(AGENT_WATCH_SETTLE_S)
+        while True:
+            try:
+                await loop.run_in_executor(None, applog.in_job("agent-watch")(_agent_watch_once))
+            except Exception as e:
+                print(f"[agent-watch] loop error: {e}", flush=True)
+            await asyncio.sleep(AGENT_WATCH_S)
+    asyncio.get_event_loop().create_task(_loop())
+
 def _reap_agents(conn, now):
-    """Alert on any agent that has gone silent past its threshold. Runs on every report (the live
-    local agent's cadence drives it); dispatch_alert's per-key cooldown prevents repeat spam."""
+    """Alert on any agent that has gone silent past its threshold. Runs on every report and on a timer
+    (_start_agent_watch_task); dispatch_alert's per-key cooldown prevents repeat spam."""
     for a in agent_states(conn, now):
         if a["severity"] in ("WARN", "CRIT"):
             dispatch_alert(a["severity"], f"agent '{a['name']}' not reporting",
@@ -2130,12 +2160,12 @@ async def report(request: Request):
                 text = f"[{agent}] {why}".strip()
                 if s.get("type") == "removable" and d.get("attached") is False:   # "where did I put it?"
                     text += ". " + _drive_where(_drive_places(conn).get((agent, name)))
-                alerts.append((sev, f"{name}: {sev}", text, f"cairn-{name}", kw))
+                alerts.append((sev, f"{name}: {sev}", text, _alert_key(conn, agent, name), kw))
             elif s.get("type") == "removable" and sev == "OK" and prev_sev == "WARN":
                 # plugged back in and synced current again - one-shot push + email so you know it took.
                 alerts.append(("INFO", f"{name}: 2nd copy refreshed",
                                f"[{agent}] removable 2nd-leg attached and synced current again",
-                               f"cairn-{name}-ok", {"info_email": True, "force_gotify": True, "cooldown": 0}))
+                               _alert_key(conn, agent, name) + "-ok", {"info_email": True, "force_gotify": True, "cooldown": 0}))
         # Authoritative report: retire (disable) targets THIS agent used to own but no longer reports,
         # so removing a target from targets.yaml - or reassigning it to another agent - doesn't leave a
         # ghost row on the board. A re-reported target is re-enabled above. Guard: only when the agent
@@ -2169,6 +2199,7 @@ def poll_intents(agent: str):
     (auth: middleware - agent role)"""
     now = int(time.time())
     with db() as conn:
+        lost = _stall_lost_intents(conn, agent, now)
         rows = [dict(r) for r in conn.execute("""
             SELECT i.id, i.action, i.opts, t.name AS target
             FROM intents i JOIN targets t ON t.id=i.target_id
@@ -2183,7 +2214,35 @@ def poll_intents(agent: str):
             r["opts"] = opts
             r["create_snapshot"] = opts.get("create_snapshot", True)  # convenience/back-compat
         conn.commit()
+    for x in lost:
+        dispatch_alert("WARN", f"action unfinished: {x['target']} {x['action']}", f"[{agent}] {LOST_MSG}",
+                       f"act-{x['id']}")
     return {"intents": rows}
+
+LOST_MSG = ("The agent stopped or lost contact before it reported how this ended. It may or may not have "
+            "finished: check, then run it again if needed.")
+INTENT_LOST_MAX_S = 7 * DAY     # older leftovers stay as they are
+INTENT_DEDUPE_MAX_S = DAY       # a claimed action older than this never answers for a new click
+
+def _stall_lost_intents(conn, agent, now):
+    """An agent works through what it claimed, reports it, and only then asks for more. So whatever it still
+    holds when it asks again is lost (it was restarted, or never got the answer to its poll). Say so, or it
+    reads as running for ever. A real removable backup is the exception: it runs on by itself for hours."""
+    lost = []
+    for r in conn.execute("SELECT i.id, i.action, i.opts, t.name AS target FROM intents i "
+                          "JOIN targets t ON t.id=i.target_id WHERE i.state='claimed' AND i.claimed_by=? "
+                          "AND i.claimed_ts>=?", (agent, now - INTENT_LOST_MAX_S)).fetchall():
+        try:
+            dry = bool(json.loads(r["opts"] or "{}").get("dryrun"))
+        except (ValueError, TypeError, AttributeError):
+            dry = False
+        if r["action"] == "backup-now" and not dry:
+            continue
+        conn.execute("UPDATE intents SET state='stalled',result=?,result_ts=?,progress=NULL,progress_ts=NULL "
+                     "WHERE id=? AND state='claimed'",
+                     (json.dumps({"ok": False, "output": LOST_MSG}), now, r["id"]))
+        lost.append(dict(r))
+    return lost
 
 # Recovery actions (httm/zfs listing + copy-only restore). Defined here so intent_result can size the
 # stored result: a listing must be kept whole to stay parseable, everything else stays compact.
@@ -2196,6 +2255,25 @@ RECOVER_CACHE_TTL = int(os.environ.get("CAIRN_RECOVER_CACHE_TTL", "600"))
 # How stale a per-dataset "deleted files" manifest may get before the agent re-walks it. The agent polls
 # for due datasets each loop but only walks those older than this, so a nightly cadence is the default.
 RECOVER_WALK_INTERVAL = int(os.environ.get("CAIRN_RECOVER_WALK_INTERVAL", "86400"))
+
+def _fit_result(body, cap):
+    """The result as JSON of at most `cap` characters. The output is shortened, not the JSON: a cut-off
+    document can't be parsed, and accents and emoji take 6 to 12 characters each once escaped."""
+    text = json.dumps(body)
+    if len(text) <= cap:
+        return text
+    body = {k: v if k == "output" or not isinstance(v, str) else v[:200] for k, v in body.items()}
+    out = str(body.get("output") or "")
+    lo, hi = 0, len(out)                # the longest tail that fits: the end says how it went
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(json.dumps(dict(body, output=out[-mid:]))) <= cap:
+            lo = mid
+        else:
+            hi = mid - 1
+    body["output"] = out[-lo:] if lo else ""
+    text = json.dumps(body)
+    return text if len(text) <= cap else json.dumps({"ok": bool(body.get("ok")), "output": ""})
 
 def _own_intent(conn, request, iid):
     """A bound agent token may only finish or update intents its own agent claimed."""
@@ -2220,7 +2298,7 @@ async def intent_result(iid: int, request: Request):
         act = r["action"] if r else None
         cap = 1048576 if act == "recover-versions" else (262144 if act in RECOVER_ACTIONS else 4000)
         conn.execute("UPDATE intents SET state=?,result=?,result_ts=?,progress=NULL,progress_ts=NULL WHERE id=?",
-                     (state, json.dumps(body)[:cap], int(time.time()), iid))
+                     (state, _fit_result(body, cap), int(time.time()), iid))
         conn.commit()
     tgt = r["target"] if r else "?"; act = r["action"] if r else "?"
     out = (body.get("output") or "")[:1500]
@@ -2326,7 +2404,8 @@ async def create_action(request: Request):
                     "AND state='done' AND result_ts>=? ORDER BY result_ts DESC LIMIT 25",
                     (r["id"], action, cutoff)).fetchall():
                 try:
-                    same = (json.loads(c["opts"] or "{}").get("path") or "") == want_path
+                    co = json.loads(c["opts"] or "{}")      # a dry-run's "would run: ..." is not a listing
+                    same = (co.get("path") or "") == want_path and not co.get("dryrun")
                 except (ValueError, TypeError):
                     same = False
                 if same:
@@ -2339,13 +2418,13 @@ async def create_action(request: Request):
         # excluded (each is a distinct copy).
         if action in ("recover-points", "recover-search", "recover-deleted", "recover-versions",
                       "recover-walk", "recover-dirtree", "restore-drill"):
-            want_path = opts.get("path") or ""
+            what = lambda o: (o.get("path") or "", bool(o.get("dryrun")), o.get("dataset") or "")
             for e in conn.execute(
                     "SELECT id, opts FROM intents WHERE target_id=? AND action=? "
-                    "AND state IN ('pending','claimed') ORDER BY id DESC LIMIT 25",
-                    (r["id"], action)).fetchall():
+                    "AND (state='pending' OR (state='claimed' AND claimed_ts>=?)) ORDER BY id DESC LIMIT 25",
+                    (r["id"], action, int(time.time()) - INTENT_DEDUPE_MAX_S)).fetchall():
                 try:
-                    same = (json.loads(e["opts"] or "{}").get("path") or "") == want_path
+                    same = what(json.loads(e["opts"] or "{}")) == what(opts)
                 except (ValueError, TypeError):
                     same = False
                 if same:
@@ -2422,6 +2501,16 @@ def _removable_host(conn, removable):
         (removable,)).fetchone()
     return (r["hn"] or r["ag"] or "host") if r else "host"
 
+def _link_meta(conn, agent, removable, dataset):
+    """What a link's last census and content check found, as stored: {census, verify}."""
+    r = conn.execute("SELECT meta_json FROM removable_links WHERE agent=? AND removable=? AND dataset=?",
+                     (agent, removable, dataset)).fetchone()
+    try:
+        m = json.loads(r["meta_json"] or "{}") if r else {}
+        return m if isinstance(m, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
 def _link_suggest(conn, agent, removable, suggestions, now):
     """Upsert discovery suggestions. A CONFIRMED row is preserved (only its score refreshes); a new
     suggestion lands as confirmed=0. Unconfirmed suggestions no longer proposed are dropped so stale
@@ -2435,7 +2524,7 @@ def _link_suggest(conn, agent, removable, suggestions, now):
         if _link_name_error(conn, ds):
             continue
         keep.add(ds)
-        meta = json.dumps({"census": s["census"]}) if s.get("census") else None
+        meta = json.dumps(dict(_link_meta(conn, agent, removable, ds), census=s["census"])) if s.get("census") else None
         conn.execute(
             "INSERT INTO removable_links(agent,removable,dataset,dest_subpath,confirmed,score,meta_json,updated_ts) "
             "VALUES(?,?,?,?,0,?,?,?) ON CONFLICT(agent,removable,dataset) DO UPDATE SET "
@@ -2451,13 +2540,13 @@ def _link_suggest(conn, agent, removable, suggestions, now):
                          (agent, removable, r["dataset"]))
     conn.commit()
 
-def _subpath_conflict(conn, agent, removable, dataset, sub):
+def _subpath_conflict(conn, agent, removable, dataset, sub, confirmed_only=False):
     """A dataset's folder on a drive must be non-root and must not nest with another dataset's folder,
     so trees never mix. Returns an error message or None."""
     sub = (sub or "").strip("/")
     if not sub:
         return "destination can't be the drive root - give each dataset its own subfolder"
-    for L in _links_for(conn, removable=removable, agent=agent):
+    for L in _links_for(conn, removable=removable, agent=agent, confirmed_only=confirmed_only):
         if L["dataset"] == dataset:
             continue
         other = (L["dest_subpath"] or "").strip("/")
@@ -2614,17 +2703,14 @@ async def agent_removable_links_push(request: Request):
                          (int(body.get("ts") or now), agent, removable, ds)); conn.commit()
             return {"ok": True}
         if op == "census":                    # tier-1 diff/fit result (size+mtime; NOT freshness)
-            meta = json.dumps({"census": body.get("census") or {}})
+            meta = _link_meta(conn, agent, removable, ds)       # keep the last content check beside it
+            meta["census"] = body.get("census") or {}; meta = json.dumps(meta)
             conn.execute("UPDATE removable_links SET meta_json=? WHERE agent=? AND removable=? AND dataset=?",
                          (meta, agent, removable, ds)); conn.commit()
             return {"ok": True}
         if op == "verify":                    # tier-2/3 CONTENT verify. Only a CLEAN verify sets
-            cur = conn.execute("SELECT meta_json FROM removable_links WHERE agent=? AND removable=? AND dataset=?",
-                               (agent, removable, ds)).fetchone()  # freshness (verify_ts) - a verify with
-            try:                                                   # mismatches/untagged files is stored but
-                meta = json.loads(cur["meta_json"]) if cur and cur["meta_json"] else {}  # NOT counted fresh
-            except (ValueError, TypeError):
-                meta = {}
+            # freshness (verify_ts) - a verify with mismatches/untagged files is stored but NOT counted fresh
+            meta = _link_meta(conn, agent, removable, ds)
             meta["verify"] = body.get("result") or {}
             ts = int(body.get("ts") or now)
             if body.get("verified"):
@@ -2666,7 +2752,7 @@ async def removable_links_confirm(request: Request):
     with db() as conn:
         allow_plaintext = bool(body.get("allow_plaintext"))
         if body.get("id"):
-            row = conn.execute("SELECT removable,dataset,dest_subpath FROM removable_links WHERE id=?",
+            row = conn.execute("SELECT agent,removable,dataset,dest_subpath FROM removable_links WHERE id=?",
                                (int(body["id"]),)).fetchone()
             if row and _cmd.subpath_error(row["dest_subpath"]):
                 raise HTTPException(400, _cmd.subpath_error(row["dest_subpath"]))
@@ -2674,12 +2760,17 @@ async def removable_links_confirm(request: Request):
                 raise HTTPException(400, _link_name_error(conn, row["dataset"]))
             if row and _dataset_encrypted(conn, row["dataset"]) and not allow_plaintext:
                 raise HTTPException(409, ENC_REMOVABLE_MSG.format(ds=row["dataset"]))
+            if not row:         # a new scan replaced the suggestions since the page was drawn
+                raise HTTPException(404, "that suggestion is gone - reload the page and pick again")
+            conflict = _subpath_conflict(conn, row["agent"], row["removable"], row["dataset"], row["dest_subpath"],
+                                         confirmed_only=True)   # a rival suggestion is not in the way yet
+            if conflict:
+                raise HTTPException(409, conflict)
             conn.execute("UPDATE removable_links SET confirmed=1, updated_ts=?, "
                          "allow_plaintext=MAX(COALESCE(allow_plaintext,0),?) WHERE id=?",
                          (now, 1 if allow_plaintext else 0, int(body["id"])))
-            if row:
-                _log_link_event(conn, row["removable"], "link-confirmed",
-                                f"{_ds_source(conn, row['dataset'])} → {row['dest_subpath']}")
+            _log_link_event(conn, row["removable"], "link-confirmed",
+                            f"{_ds_source(conn, row['dataset'])} → {row['dest_subpath']}")
             conn.commit()
             return {"ok": True}
         removable = (body.get("removable") or "").strip(); dataset = (body.get("dataset") or "").strip()
@@ -2968,15 +3059,18 @@ async def drill_push(request: Request):
     # A drill run from the dashboard reports through its action (intent_result alerts on that); a
     # scheduled one has nobody watching, so a copy that fails to read back alerts here, once.
     if not same and not body.get("manual"):
+        # one key per copy: a drive holds several datasets, and this alert is not repeated, so one that a
+        # shared key kept quiet would never be heard of
+        key = f"cairn-drill-{agent}-{target}-{dataset}"
         if status == "mismatch":
             dispatch_alert("CRIT", f"{target}: restore drill FAILED",
                            f"[{agent}] {len(detail['bad'])} of {detail['checked']} files read back from {copy} "
                            f"did not match {dataset}. A copy that cannot be read back is not a backup: "
-                           "check that drive or pool.", f"cairn-drill-{target}")
+                           "check that drive or pool.", key)
         elif status == "pass" and prev and prev["status"] == "mismatch":
             dispatch_alert("INFO", f"{target}: restore drill passes again",
                            f"[{agent}] {files} files read back from {copy} and matched {dataset}",
-                           f"cairn-drill-{target}-ok", info_email=True, cooldown=0)
+                           key + "-ok", info_email=True, cooldown=0)
     return {"ok": True, "recorded": not same}
 
 @app.get("/api/v1/backup/drills")
@@ -4178,7 +4272,7 @@ async function scanRemovable(name){   // read-only discovery scan; results appea
 async function confirmLink(id){
   var r=await fetch('/api/v1/backup/removable-links',{method:'POST',
     headers:{'Content-Type':'application/json'}, body:JSON.stringify({id:id})});
-  if(r.ok) liveRefresh(); else toast('Confirm failed','err');
+  if(r.ok) liveRefresh(); else { var j={}; try{j=await r.json()}catch(e){} toast('Confirm failed: '+(j.detail||r.status),'err'); }
 }
 async function placeDrive(btn, removable, agent){   // where the drive is kept; the current values sit on the button
   var r=await uiModal({title:'Where is '+removable+'?', body:'Note where you keep it. The reminder to plug it in '
