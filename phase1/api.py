@@ -1335,19 +1335,25 @@ def coverage_gap():
             gaps.append(dict(name=r["name"], gap="replication stale/broken", severity="CRIT"))
     return {"gaps": gaps}
 
-@app.get("/api/v1/backup/timeline")
-def timeline(days: int = 14):
+def _timeline_grid(days, per_agent):
+    """Worst severity per target per day. per_agent keys by "agent/name" so two agents' same-named
+    targets stay apart; otherwise by bare name (what the dashboard heatmap looks up)."""
     since = int(time.time()) - days * DAY
     with db() as conn:
-        q = """SELECT t.name, s.ts, s.severity FROM status s JOIN targets t ON t.id=s.target_id
-               WHERE s.ts>=? ORDER BY t.name, s.ts"""
+        q = """SELECT t.name, t.agent, s.ts, s.severity FROM status s JOIN targets t ON t.id=s.target_id
+               WHERE s.ts>=? ORDER BY t.agent, t.name, s.ts"""
         grid = {}
         for r in conn.execute(q, (since,)):
+            key = f"{r['agent']}/{r['name']}" if per_agent and r["agent"] else r["name"]
             day = time.strftime("%Y-%m-%d", time.localtime(r["ts"]))
-            cell = grid.setdefault(r["name"], {}).setdefault(day, "OK")
+            cell = grid.setdefault(key, {}).setdefault(day, "OK")
             if SEV_ORDER.get(r["severity"], 9) < SEV_ORDER.get(cell, 9):
-                grid[r["name"]][day] = r["severity"]  # worst wins per day
-    return {"days": days, "grid": grid}
+                grid[key][day] = r["severity"]  # worst wins per day
+    return grid
+
+@app.get("/api/v1/backup/timeline")
+def timeline(days: int = 14):
+    return {"days": days, "grid": _timeline_grid(days, True)}
 
 # ---------------- control plane: agents report status + poll intents (token-authed) ----------------
 # The API never touches ZFS/borg/disks. Agents (local + remote) do all host work and talk HTTP.
@@ -6329,7 +6335,7 @@ def _card(r, can_act, viewer=False, cid=""):
 
 def _heatmap(order_names):
     """14-day worst-severity-per-day grid, aligned to the card order."""
-    grid = timeline(14)["grid"]
+    grid = _timeline_grid(14, False)
     days = [time.strftime("%Y-%m-%d", time.localtime(time.time() - i * DAY)) for i in range(13, -1, -1)]
     out = ""
     for name in order_names:
