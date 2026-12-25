@@ -2197,19 +2197,25 @@ async def report(request: Request):
     return {"ok": True, "ingested": len(statuses), "refused": refused, "update": do_update}
 
 @app.get("/api/v1/backup/intents")
-def poll_intents(agent: str):
-    """An agent claims the pending intents for the targets IT owns (routed by targets.agent).
+def poll_intents(agent: str, running: str = None):
+    """An agent claims the pending intents for the targets IT owns (routed by targets.agent). `running` =
+    the ids it still has to report, comma-separated; an agent from before 0.65.2 doesn't send it.
     (auth: middleware - agent role)"""
     now = int(time.time())
+    held = None if running is None else {int(x) for x in running.split(",") if x.isdecimal()}
+    rows = []
     with db() as conn:
-        lost = _stall_lost_intents(conn, agent, now)
-        rows = [dict(r) for r in conn.execute("""
+        lost = _stall_lost_intents(conn, agent, now, held)
+        expired = _expire_intents(conn, agent, now)
+        waiting = [dict(r) for r in conn.execute("""
             SELECT i.id, i.action, i.opts, t.name AS target
             FROM intents i JOIN targets t ON t.id=i.target_id
             WHERE i.state='pending' AND t.agent=? ORDER BY i.created_ts""", (agent,)).fetchall()]
-        for r in rows:
-            conn.execute("UPDATE intents SET state='claimed',claimed_ts=?,claimed_by=? WHERE id=?",
-                         (now, agent, r["id"]))
+        for r in waiting:
+            if not conn.execute("UPDATE intents SET state='claimed',claimed_ts=?,claimed_by=? "
+                                "WHERE id=? AND state='pending'", (now, agent, r["id"])).rowcount:
+                continue        # another poll under the same name got it first
+            rows.append(r)
             try:
                 opts = json.loads(r.pop("opts") or "{}")
             except (ValueError, TypeError):
@@ -2220,17 +2226,42 @@ def poll_intents(agent: str):
     for x in lost:
         dispatch_alert("WARN", f"action unfinished: {x['target']} {x['action']}", f"[{agent}] {LOST_MSG}",
                        f"act-{x['id']}")
+    if expired:
+        dispatch_alert("WARN", f"{agent}: {len(expired)} queued action(s) expired",
+                       f"[{agent}] not run, because the agent was away for too long: "
+                       + ", ".join(f"{x['target']} {x['action']}" for x in expired[:20])
+                       + ". Start them again if they are still wanted.", f"expired-{expired[-1]['id']}")
     return {"intents": rows}
+
+# An action still waiting after this many hours is dropped, not run: whoever clicked "Mirror" on Monday
+# doesn't expect it on Friday. 0 = never.
+INTENT_TTL_H = max(0.0, float(os.environ.get("CAIRN_INTENT_TTL_H", "24") or 24))
+
+def _expire_intents(conn, agent, now):
+    """Drop what waited too long for this agent. 'canceled' is the state for "never ran"."""
+    if not INTENT_TTL_H:
+        return []
+    old = [dict(r) for r in conn.execute(
+        "SELECT i.id, i.action, t.name AS target FROM intents i JOIN targets t ON t.id=i.target_id "
+        "WHERE i.state='pending' AND t.agent=? AND i.created_ts<? ORDER BY i.id",
+        (agent, now - INTENT_TTL_H * 3600)).fetchall()]
+    msg = (f"Not run: it waited more than {INTENT_TTL_H:g} hours for the agent, so it was dropped. "
+           "Start it again if it is still wanted.")
+    return [x for x in old if conn.execute(
+        "UPDATE intents SET state='canceled',result=?,result_ts=? WHERE id=? AND state='pending'",
+        (json.dumps({"ok": False, "output": msg}), now, x["id"])).rowcount]
 
 LOST_MSG = ("The agent stopped or lost contact before it reported how this ended. It may or may not have "
             "finished: check, then run it again if needed.")
 INTENT_LOST_MAX_S = 7 * DAY     # older leftovers stay as they are
 INTENT_DEDUPE_MAX_S = DAY       # a claimed action older than this never answers for a new click
 
-def _stall_lost_intents(conn, agent, now):
+def _stall_lost_intents(conn, agent, now, held=None):
     """An agent works through what it claimed, reports it, and only then asks for more. So whatever it still
     holds when it asks again is lost (it was restarted, or never got the answer to its poll). Say so, or it
-    reads as running for ever. A real removable backup is the exception: it runs on by itself for hours."""
+    reads as running for ever. `held` = the ids it says it still has (a removable backup runs on by itself for
+    hours; a result can be waiting to be sent). None = an older agent that doesn't say: then a real removable
+    backup gets the benefit of the doubt."""
     lost = []
     for r in conn.execute("SELECT i.id, i.action, i.opts, t.name AS target FROM intents i "
                           "JOIN targets t ON t.id=i.target_id WHERE i.state='claimed' AND i.claimed_by=? "
@@ -2239,7 +2270,7 @@ def _stall_lost_intents(conn, agent, now):
             dry = bool(json.loads(r["opts"] or "{}").get("dryrun"))
         except (ValueError, TypeError, AttributeError):
             dry = False
-        if r["action"] == "backup-now" and not dry:
+        if (r["action"] == "backup-now" and not dry) if held is None else r["id"] in held:
             continue
         conn.execute("UPDATE intents SET state='stalled',result=?,result_ts=?,progress=NULL,progress_ts=NULL "
                      "WHERE id=? AND state='claimed'",
@@ -2424,8 +2455,10 @@ async def create_action(request: Request):
             what = lambda o: (o.get("path") or "", bool(o.get("dryrun")), o.get("dataset") or "")
             for e in conn.execute(
                     "SELECT id, opts FROM intents WHERE target_id=? AND action=? "
-                    "AND (state='pending' OR (state='claimed' AND claimed_ts>=?)) ORDER BY id DESC LIMIT 25",
-                    (r["id"], action, int(time.time()) - INTENT_DEDUPE_MAX_S)).fetchall():
+                    "AND ((state='pending' AND created_ts>=?) OR (state='claimed' AND claimed_ts>=?)) "
+                    "ORDER BY id DESC LIMIT 25",     # one about to expire must not answer for a new click
+                    (r["id"], action, int(time.time() - INTENT_TTL_H * 1800) if INTENT_TTL_H else 0,
+                     int(time.time()) - INTENT_DEDUPE_MAX_S)).fetchall():
                 try:
                     same = what(json.loads(e["opts"] or "{}")) == what(opts)
                 except (ValueError, TypeError):
@@ -4377,7 +4410,7 @@ async function applyExcludes(btn, lid){   // save excluded folders, recompute ce
   for(var i=0;i<150;i++){
     await new Promise(function(s){ setTimeout(s,2000); });
     var st; try{ st=(await (await fetch('/api/v1/backup/actions/'+j.id)).json()).state; }catch(e){ break; }
-    if(st==='done'||st==='failed'||st==='stalled') break;
+    if(actIsDone(st)) break;
   }
   liveRefresh();
 }
@@ -4890,7 +4923,7 @@ async function pollAction(id, maxTries){                // resolve to {state,out
   for(var i=0;i<lim;i++){
     var j=await (await fetch('/api/v1/backup/actions/'+id)).json();
     var st=j.state||'?';
-    if(['done','failed','stalled'].includes(st)){
+    if(actIsDone(st)){
       var res={}; try{res=JSON.parse(j.result||'{}')}catch(e){}
       return {state:st, output:res.output||'', cmd:res.cmd||'', action:j.action};
     }

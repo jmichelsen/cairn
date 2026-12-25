@@ -188,8 +188,8 @@ def _jobs_save(d):
         with open(p + ".tmp", "w") as f:
             json.dump(d, f)
         os.replace(p + ".tmp", p)
-    except OSError:
-        pass
+    except OSError as e:
+        print(f"  could not write {_jobs_path()}: {e}. A backup started now would not be reported")
 
 def _jobs_add(iid, rec):
     d = _jobs_load(); d[str(iid)] = rec; _jobs_save(d)
@@ -245,6 +245,21 @@ def _flush_results():
                 raise                   # still down: keep this one and the rest
             print(f"  intent {iid}: the server refused the result: {e}")
         d = _unsent_load(); d.pop(iid, None); _unsent_save(d)
+
+def _held_ids():
+    """The actions this agent still has to report: backups running by themselves, and results the server
+    couldn't take yet. Sent with every poll, so the server can tell a long backup from one that died before
+    it started. None when a list is there but can't be read: say nothing rather than "none"."""
+    ids = set()
+    for path in (_jobs_path(), _unsent_path()):
+        try:
+            with open(path) as f:
+                ids.update(int(i) for i in (json.load(f) or {}))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError):
+            return None
+    return sorted(ids)
 
 def _job_running(rec):
     """True while a detached job's shell is alive. The shell carries the done-marker's path in its own
@@ -404,18 +419,20 @@ def _backup_script(t, jobs, skipped_enc, opts, jcur):
         # Looked at when its turn comes, hours later perhaps: an empty source is an unmounted one, and
         # copying it would stamp a fresh backup or, as a mirror, empty the drive's copy.
         src = jt.get("source")
-        if src:
-            sl.append(f'if [ -z "$(ls -A {q(src.rstrip("/") + "/")} 2>/dev/null | head -n 1)" ]; then '
+        empty = f'[ -z "$(ls -A {q(src.rstrip("/") + "/")} 2>/dev/null | head -n 1)" ]' if src else "false"
+        sl.append(f"if {empty}; then "
                       + say(f"{label}: FAIL (the source folder is empty or can't be read; the drive was left alone)")
                       + "; ok=0; else")
-        if stamp:
-            sl.append(f'if {C.shlex.join(cmd)}; then date +%s > {q(stamp)}; else ok=0; fi')
-            if ds:
-                ds_stamps.append({"name": ds, "stamp": stamp})
-        else:
-            sl.append(f'{C.shlex.join(cmd)} || ok=0')
-        if src:
-            sl.append("fi")
+        # rsync's 24 = files were deleted from the source while it copied, the rest is on the drive. That is
+        # a good backup, unless they went because the whole source did (unmounted halfway).
+        sl.append(f'{C.shlex.join(cmd)}; rc=$?')
+        sl.append(f'if [ "$rc" = {C.RSYNC_VANISHED} ] && ! {empty}; then rc=0; '
+                  + say(f"{label}: note: some files were deleted from the source during the copy; "
+                        "everything else was copied") + "; fi")
+        sl.append('if [ "$rc" = 0 ]; then ' + (f"date +%s > {q(stamp)}" if stamp else ":") + "; else ok=0; fi")
+        if stamp and ds:
+            ds_stamps.append({"name": ds, "stamp": stamp})
+        sl.append("fi")
     _post = C.hook_shell(t, "post", "backup-now", '"$r"')
     if _post:  # always runs after the copies, told whether they succeeded
         sl.append('if [ "$ok" = 1 ]; then r=ok; else r=fail; fi')
@@ -433,7 +450,9 @@ def _cleanup_job(rec):
 
 def do_execute(cfg):
     tmap = {t["name"]: t for t in cfg.get("targets", [])}
-    res = api_call("GET", f"/api/v1/backup/intents?agent={NAME}") or {}
+    held = _held_ids()
+    res = api_call("GET", f"/api/v1/backup/intents?agent={NAME}"
+                   + ("" if held is None else "&running=" + ",".join(map(str, held)))) or {}
     intents = res.get("intents", [])
     # The poll claimed all of them at once: whatever happens to one, the rest still have to run and report.
     for it in intents:
@@ -558,13 +577,13 @@ def _run_intent(cfg, tmap, it):
             tier = "xattr" if C.drive_tagged_fraction(dest) >= 0.8 else "hash"
         if tier in ("xattr", "hash"):
             if tier == "xattr":
-                res, err = C.xattr_verify(srcp, dest)
+                res, err = C.xattr_verify(srcp, dest, excludes=_exlist(link))
                 detail = (f"{res['present']} present, {res['missing']} missing content "
                           f"({res['missing_bytes']/1e9:.1f} GB), {res['dest_untagged']} drive files untagged"
                           if res else "")
             else:
                 res, err = C.hash_ledger_verify(srcp, dest, ledger_path=C._ledger_path(target, ds),
-                                                timeout=RECOVER_WALK_TIMEOUT * 8)
+                                                timeout=RECOVER_WALK_TIMEOUT * 8, excludes=_exlist(link))
                 detail = (f"{res['present']} present, {res['missing']} missing content "
                           f"({res['missing_bytes']/1e9:.1f} GB); ledger {res['ledger']}" if res else "")
             if err:
@@ -572,6 +591,9 @@ def _run_intent(cfg, tmap, it):
             api_call("POST", "/api/v1/backup/agent/removable-links",
                      {"agent": NAME, "removable": target, "op": "verify", "dataset": ds,
                       "method": tier, "result": res, "verified": res["clean"]})
+            if res["no_src_sig"]:
+                detail += (f"; {res['no_src_sig']} source files have no full hash, so only their name and size were "
+                           f"looked for: {res['unsigned_missing']} of them not on the drive")
             note = "" if res["clean"] else " - NOT counted fresh"
             _post_result(iid, {"ok": True, "output": f"{tier}-verify {ds}: {res['pct']:.0%} content-matched "
                                             f"({detail}){note}"})
@@ -679,7 +701,8 @@ def _run_intent(cfg, tmap, it):
                 if err:
                     oks.append(False); lines.append(f"{label}: FAIL ({err})"); continue
                 rc, so, se = C.run(cmd, timeout=min(TIMEOUT, 1800))
-                oks.append(rc == 0); lines.append(f"{label}: {'ok' if rc == 0 else 'FAIL'}\n{(so + se).strip()[-500:]}")
+                good = rc in (0, C.RSYNC_VANISHED)
+                oks.append(good); lines.append(f"{label}: {'ok' if good else 'FAIL'}\n{(so + se).strip()[-500:]}")
             for _ds in skipped_enc:
                 lines.append(f"{_ds}: SKIPPED (encrypted - would be plaintext on the removable)")
             ok = all(oks) and bool(oks)

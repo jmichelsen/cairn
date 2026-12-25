@@ -411,3 +411,190 @@ def test_an_alert_nobody_got_is_sent_again(tmp_path):
     _notify(env, "CRIT", "pool lost", "b", "k")
     _notify(env, "CRIT", "pool lost", "b", "k")
     assert captured.read_text().count("=== MSG ===") == 1      # after the outage, and only once
+
+
+# ---- leftovers of the bug hunt: files without a hash, shared drives, dead backups, rsync 24, old actions ---
+def _sig(path, sig):
+    try:
+        os.setxattr(str(path), "user.b3sig", sig)
+    except OSError:
+        pytest.skip("filesystem does not support user xattrs")
+
+
+@pytest.fixture
+def pair(tmp_path, monkeypatch):
+    """A source and its copy: one hashed file on both sides. verify(method) checks them."""
+    src, dst = tmp_path / "s", tmp_path / "d"
+    for d in (src, dst):
+        d.mkdir(); (d / "a").write_text("a"); _sig(d / "a", b"F" + b"a" * 64)
+    unreadable = set()
+
+    def b3sum(cmd, timeout=None, env=None):
+        paths = [p for p in cmd[cmd.index("--") + 1:] if os.path.basename(p) not in unreadable]
+        return 0, "".join(f"{('a' if os.path.basename(p) == 'a' else 'e') * 64}  {p}\n" for p in paths), ""
+
+    def verify(method, **kw):
+        if method == "hash":
+            monkeypatch.setattr(agent.C, "_have", lambda c: True)
+            monkeypatch.setattr(agent.C, "run", b3sum)
+        res, err = {"xattr": agent.C.xattr_verify, "hash": agent.C.hash_ledger_verify}[method](str(src), str(dst), **kw)
+        assert err is None
+        return res
+    verify.src, verify.dst, verify.unreadable = src, dst, unreadable
+    return verify
+
+
+both = pytest.mark.parametrize("method", ["xattr", "hash"])
+
+
+@both
+def test_a_file_without_a_hash_that_is_not_on_the_drive_is_missing(pair, method):
+    (pair.src / "new.txt").write_text("12345")                  # never tagged
+    (pair.src / "big.mov").write_text("123"); _sig(pair.src / "big.mov", b"Q123:beef")      # edge-signed
+    res = pair(method)
+    assert res["clean"] is False
+    assert (res["missing"], res["missing_bytes"], res["unsigned_missing"], res["no_src_sig"]) == (2, 8, 2, 2)
+
+
+@both
+def test_files_without_a_hash_that_are_on_the_drive_dont_spoil_the_check(pair, method):
+    (pair.src / "new.txt").write_text("12345"); os.symlink("nowhere", pair.src / "link")
+    (pair.dst / "moved").mkdir(); (pair.dst / "moved" / "new.txt").write_text("12345")      # another folder is fine
+    res = pair(method)
+    assert res["clean"] is True and res["missing"] == 0 and res["no_src_sig"] == 2
+
+
+@both
+def test_an_outdated_or_shared_copy_does_not_vouch_for_a_file(pair, method):
+    (pair.src / "log").write_text("123456"); (pair.dst / "log").write_text("123")           # it grew since
+    assert pair(method)["unsigned_missing"] == 1
+    (pair.dst / "log").write_text("123456")
+    (pair.src / "sub").mkdir(); (pair.src / "sub" / "log").write_text("abcdef")             # two there, one here
+    assert pair(method)["unsigned_missing"] == 1
+
+
+def test_a_drive_file_that_cannot_be_read_vouches_for_nothing(pair):
+    for d in (pair.src, pair.dst):
+        (d / "new.txt").write_text("12345")
+    assert pair("hash")["clean"] is True
+    pair.unreadable.add("new.txt")
+    assert pair("hash")["clean"] is False
+
+
+@both
+def test_files_the_link_leaves_out_are_not_missing(pair, method):
+    (pair.src / "cache" / "x").mkdir(parents=True); (pair.src / "cache" / "x" / "f").write_text("1")
+    (pair.src / "b.tmp").write_text("22")
+    assert pair(method)["unsigned_missing"] == 2
+    assert pair(method, excludes=["/cache"])["unsigned_missing"] == 1
+    assert pair(method, excludes=["/cache", "*.tmp"])["clean"] is True
+
+
+@needs_rsync
+@pytest.mark.parametrize("pattern", ["/cache", "cache", "/cache/", "cache/***", "*.tmp", "/*.tmp", "a/*.tmp", "a/**", "**/c.tmp",
+                                     "?.tmp", "[ab].tmp", "[!ab].tmp", "x[1].tmp", "/a/cache", "a*", "/x*", "nothing", "a.tmp/",
+                                     "a+(b)", "/a/", "*"])
+def test_exclude_patterns_mean_what_they_mean_to_rsync(tmp_path, pattern):
+    src, dst = tmp_path / "s", tmp_path / "d"; dst.mkdir()
+    for f in ("cache/f", "a/cache/g", "a/b.tmp", "a/d/c.tmp", "a.tmp", "x1.tmp", "x[1].tmp", "a+(b)", "a/keep", "xcache/h"):
+        (src / f).parent.mkdir(parents=True, exist_ok=True); (src / f).write_text(f)
+    subprocess.run(["rsync", "-a", "--exclude", pattern, f"{src}/", f"{dst}/"], check=True)
+    copied = {str(p.relative_to(dst)) for p in dst.rglob("*") if p.is_file()}
+    everything = [str(p.relative_to(src)) for p in src.rglob("*") if p.is_file()]
+    rx = agent.C._exclude_regex([pattern])
+    left_out = {f for f in everything if any(rx.fullmatch(f[:i]) for i in range(1, len(f) + 1) if i == len(f) or f[i - 1] == "/")}
+    assert set(everything) - left_out == copied
+
+
+def test_another_hosts_backup_does_not_make_ours_look_fresh(server, monkeypatch, tmp_path):
+    monkeypatch.setattr(agent.C.socket, "gethostname", lambda: "box.lan")
+    for sub, ts in (("cairn/box/pics", 1700000000), ("cairn/other/pics", 1700009999), ("cairn/flat", 1700009998)):
+        d = tmp_path / sub; d.mkdir(parents=True); (d / ".cairn-lastbackup").write_text(str(ts))
+    pr = {"mounted": True, "mount": str(tmp_path)}
+    assert agent.C._removable_last_backup({"name": "usb", "mount": str(tmp_path)}, pr) == 1700000000
+    monkeypatch.setattr(agent.C.socket, "gethostname", lambda: "third")
+    assert agent.C._removable_last_backup({"name": "usb3", "mount": str(tmp_path)}, pr) is None
+
+
+def _fake_rsync(tmp_path, monkeypatch, body):
+    b = tmp_path / "bin"; b.mkdir(); (b / "rsync").write_text("#!/bin/sh\n" + body); (b / "rsync").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{b}:{os.environ['PATH']}")
+
+
+def test_files_deleted_during_the_copy_do_not_fail_the_backup(drive, tmp_path, monkeypatch):
+    _fake_rsync(tmp_path, monkeypatch, "exit 24\n")
+    r = _backup(drive, 1)
+    assert r["ok"] is True and "deleted from the source during the copy" in r["output"]
+    assert "pics" in drive.stamps() and (drive.mount / "cairn/box/pics/.cairn-lastbackup").exists()
+    drive.intents = [{"id": 2, "target": "usb", "action": "backup-now", "opts": {"dryrun": True}}]
+    agent.do_execute(drive.cfg)
+    assert drive.results()[2]["ok"] is True
+
+
+@pytest.mark.parametrize("body", ["rm -f {src}/a.txt; exit 24\n", "exit 23\n"])     # the source went away / other errors
+def test_a_copy_that_lost_its_source_is_still_a_failure(drive, tmp_path, monkeypatch, body):
+    _fake_rsync(tmp_path, monkeypatch, body.format(src=drive.src))
+    assert _backup(drive, 1)["ok"] is False
+    assert drive.stamps() == {} and not (drive.mount / "cairn/box/pics/.cairn-lastbackup").exists()
+
+
+def test_the_agent_says_what_it_still_has_to_report(server, monkeypatch):
+    asked = []
+    monkeypatch.setattr(agent, "api_call", lambda m, path, body=None: asked.append(path) or {"intents": []})
+    agent.do_execute({"targets": []})
+    _job(server, 7); agent._unsent_save({"9": {"ok": True}})
+    agent.do_execute({"targets": []})
+    (server.state / "detached-jobs.json").write_text("{broken")
+    agent.do_execute({"targets": []})
+    assert [p.partition("agent=local")[2] for p in asked] == ["&running=", "&running=7,9", ""]
+
+
+def _poll_with(w, ag, running):
+    r = w.get(f"/api/v1/backup/intents?agent={ag}&running={running}", headers=ADMIN)
+    return [i["id"] for i in r.json()["intents"]]
+
+
+def test_a_backup_that_never_started_is_not_running_for_ever(web, alerts):
+    _target("os20", "t"); _target("os20", "usb", "removable")
+    a, b = _act(web, "os20", "usb", "backup-now")["id"], _act(web, "os20", "t", "snapshot")["id"]
+    assert _poll_with(web, "os20", "") == [a, b]
+    alerts.clear()
+    _poll_with(web, "os20", f"{a},{b}")             # a is copying, b's result is waiting to be sent
+    assert [_intent(i)["state"] for i in (a, b)] == ["claimed", "claimed"] and alerts == []
+    _poll_with(web, "os20", str(b))
+    assert [_intent(i)["state"] for i in (a, b)] == ["stalled", "claimed"]
+    assert [x[0] for x in alerts] == ["WARN"]
+
+
+def _age(iid, hours):
+    with api.db() as conn:
+        conn.execute("UPDATE intents SET created_ts=created_ts-? WHERE id=?", (hours * 3600, iid)); conn.commit()
+
+
+def test_an_action_that_waited_for_days_is_not_run(web, alerts):
+    _target("os21", "t"); _target("os21", "usb", "removable")
+    old, new = _act(web, "os21", "usb", "backup-now", mirror=True)["id"], _act(web, "os21", "t", "snapshot")["id"]
+    _age(old, 25); _age(new, 23)
+    alerts.clear()
+    assert _poll(web, "os21") == [new]
+    assert _intent(old)["state"] == "canceled" and "Not run" in json.loads(_intent(old)["result"])["output"]
+    assert len(alerts) == 1 and alerts[0][0] == "WARN" and "usb backup-now" in alerts[0][2]
+    alerts.clear(); _poll_with(web, "os21", str(new))
+    assert alerts == []                             # said once
+
+
+def test_expiry_can_be_switched_off(web, monkeypatch):
+    monkeypatch.setattr(api, "INTENT_TTL_H", 0)
+    _target("os22", "t")
+    a = _act(web, "os22", "t", "recover-walk")["id"]
+    _age(a, 999)
+    assert _act(web, "os22", "t", "recover-walk")["id"] == a
+    assert _poll(web, "os22") == [a]
+
+
+def test_an_action_about_to_expire_does_not_answer_for_a_new_click(web):
+    _target("os23", "t")
+    a = _act(web, "os23", "t", "recover-walk")["id"]
+    assert _act(web, "os23", "t", "recover-walk")["id"] == a
+    _age(a, 20)
+    assert _act(web, "os23", "t", "recover-walk")["id"] != a

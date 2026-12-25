@@ -292,7 +292,7 @@ mount table (no privilege); backups run on demand.
 | OK | Detached within the grace, detached and never backed up, or attached and fresh. A removable is never CRIT. |
 
 "Last backup" is the newest `.cairn-lastbackup` stamp on the mounted drive (in `dest_subpath`, or
-under `cairn/<host>/<slug>/`). A full drive never raises severity; the used % is display only.
+under this host's `cairn/<host>/<slug>/`; another host's stamps on a shared drive don't count). A full drive never raises severity; the used % is display only.
 
 **Link-driven mode.** From the card an admin runs **Detect matching datasets** (finds monitored dataset trees already
 on the drive, with a dry-run rsync census), then confirms links, or adds one by hand. A confirmed

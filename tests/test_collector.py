@@ -344,7 +344,8 @@ def test_backup_now_emits_progress_on_real_runs_only():
     assert "--info=progress2" not in collector.build_command("backup-now", _REMOVABLE_T, {"dryrun": True})[0]
 
 
-def test_removable_last_backup_uses_freshest_per_link_stamp(tmp_path):
+def test_removable_last_backup_uses_freshest_per_link_stamp(tmp_path, monkeypatch):
+    monkeypatch.setattr(collector.socket, "gethostname", lambda: "mclife")
     # link-driven drive: no target-level dest_subpath; each dataset writes its own stamp under cairn/
     mount = tmp_path
     d1 = mount / "cairn" / "mclife" / "mcz_mclife_Pics"; d1.mkdir(parents=True)
@@ -1376,7 +1377,8 @@ def test_known_block_hit_mid_scrub_covers_the_scrub_finish(monkeypatch, tmp_path
     assert st["severity"] == "CRIT"
 
 
-def test_removable_remembers_last_backup_for_when_it_is_unplugged(tmp_path):
+def test_removable_remembers_last_backup_for_when_it_is_unplugged(tmp_path, monkeypatch):
+    monkeypatch.setattr(collector.socket, "gethostname", lambda: "mclife")
     mount = tmp_path / "drive"
     d = mount / "cairn" / "mclife" / "mcz_mclife_Pics"; d.mkdir(parents=True)
     (d / ".cairn-lastbackup").write_text("1700000000")
