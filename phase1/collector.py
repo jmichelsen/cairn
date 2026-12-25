@@ -11,7 +11,7 @@ Usage:
   collector.py [--once] [--db PATH] [--targets PATH] [--alert]
 Env (or /etc/cairn/cairn.env): CAIRN_DB, CAIRN_TARGETS, BORG_PASSPHRASE_*
 """
-import argparse, datetime, json, os, re, shlex, shutil, signal, sqlite3, subprocess, sys, time
+import argparse, datetime, json, os, re, shlex, shutil, signal, socket, sqlite3, stat, subprocess, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -33,6 +33,7 @@ DAY = 86400
 # and --delete-excluded, and keeps it out of the itemized diff).
 LASTBACKUP_MARKER = ".cairn-lastbackup"
 PROTECT_MARKER_FILTER = f"protect {LASTBACKUP_MARKER}"
+RSYNC_VANISHED = 24     # rsync's exit code when files were deleted from the source while it ran
 
 # ---------- small shell helpers ----------
 def run(cmd, timeout=60, env=None):
@@ -1259,15 +1260,17 @@ def _removable_last_backup(t, pr):
     """Authoritative last-backup epoch = the FRESHEST on-drive stamp when present+mounted, else host-side
     state. A link-driven drive (no target-level dest_subpath) writes one `.cairn-lastbackup` per dataset
     under cairn/<host>/<slug>/, so the drive's 'last backup' is the newest of those - NOT the (absent)
-    stamp at the drive root, which is why a freshly-backed-up drive used to read 'no last backup found'."""
+    stamp at the drive root, which is why a freshly-backed-up drive used to read 'no last backup found'.
+    Only THIS host's folder counts: a drive used on two hosts holds the other one's stamps too, and those
+    say nothing about this host's files. The same goes for cairn/<slug>, which doesn't name its host."""
     if pr["mounted"] and pr["mount"]:
         import glob
         cands = []
         dest = _removable_dest(t)
         if dest:
             cands.append(os.path.join(dest, ".cairn-lastbackup"))          # single-source / target-level
-        cands += glob.glob(os.path.join(pr["mount"], "cairn", "*", "*", ".cairn-lastbackup"))  # cairn/<host>/<slug>
-        cands += glob.glob(os.path.join(pr["mount"], "cairn", "*", ".cairn-lastbackup"))        # cairn/<slug> (flat)
+        mine = os.path.dirname(cairn_subpath("x", socket.gethostname().split(".")[0]))   # cairn/<this host>
+        cands += glob.glob(os.path.join(glob.escape(os.path.join(pr["mount"], mine)), "*", LASTBACKUP_MARKER))
         stamps = []
         for c in cands:
             try:
@@ -1276,7 +1279,7 @@ def _removable_last_backup(t, pr):
             except (OSError, ValueError):
                 pass
         if stamps:
-            # A linked folder outside cairn/ isn't in the list above; the agent noted its date on the host
+            # A linked folder outside cairn/<host>/ isn't in the list above; the agent noted its date on the host
             # when the backup ended, so an older stamp from another dataset must not replace it.
             last = max(stamps + [int(removable_state(t).get("last_backup_ts") or 0)])
             if removable_state(t).get("last_backup_ts") != last:
@@ -1402,7 +1405,7 @@ def rsync_census(src, dest, excludes=None, timeout=1800):
         cmd += ["--exclude", str(ex)]
     cmd += ["--", src.rstrip("/") + "/", dest.rstrip("/") + "/"]
     rc, out, err = run(cmd, timeout=timeout)
-    if rc not in (0, 24):                       # 24 = a source file vanished mid-scan; harmless here
+    if rc not in (0, RSYNC_VANISHED):           # a source file vanished mid-scan; harmless here
         return None, _errline(err, out, rc)
 
     def num(pat):
@@ -1480,16 +1483,61 @@ def drive_tagged_fraction(dest, sample=300):
                 return tagged / seen
     return (tagged / seen) if seen else 0.0
 
-def xattr_verify(src, dest, cap=1000000):
-    """Tier-2 CONTENT coverage with NO file reads - PATH-INDEPENDENT: is each source file's content
-    present ANYWHERE on the drive (by cached b3sig hash)? Ignores reorganization (unlike the path-based
-    census). Needs both sides tagged (an -X sync or a hash-ledger apply seeds the drive). `clean` =
-    every source file's content is on the drive (a complete copy); `missing`/`missing_bytes` = the true
-    content gap; `dest_untagged` flags a drive that isn't hash-tagged yet (=> re-sync with -X)."""
-    src = src.rstrip("/"); dest = dest.rstrip("/")
-    drive, dest_untagged = _xattr_hashset(dest)
-    present = missing = no_src_sig = 0; missing_bytes = 0
+def _exclude_regex(patterns):
+    """One regex for a link's rsync exclude patterns, matched against a path relative to the source (a folder
+    ends in "/"), or None. A pattern this can't read excludes nothing: the check then says too much, not
+    too little."""
+    out = []
+    for p in patterns or []:
+        p = str(p)
+        if p.endswith("/***"):
+            p = p[:-3]
+        only_dir, anchored = p.endswith("/"), p.startswith("/")
+        p = p.strip("/")
+        if not p or "[:" in p or p.startswith(("+ ", "- ")):
+            continue
+        rx = ""; i = 0; wild = any(ch in p for ch in "*?[")
+        while i < len(p):
+            ch = p[i]; end = p.find("]", i + 2) if ch == "[" else -1
+            if p.startswith("**", i):
+                rx += ".*"; i += 2; continue
+            if ch == "*":
+                rx += "[^/]*"
+            elif ch == "?":
+                rx += "[^/]"
+            elif end > 0:
+                body = p[i + 1:end]; neg = body[0] in "!^"
+                rx += "[" + ("^/" if neg else "") + body[neg:].replace("\\", "\\\\").replace("[", "\\[") + "]"
+                i = end
+            elif ch == "\\" and wild and i + 1 < len(p):
+                i += 1; rx += re.escape(p[i])
+            else:
+                rx += re.escape(ch)
+            i += 1
+        rx = ("" if anchored else "(?:.*/)?") + rx + ("/" if only_dir else "/?")
+        try:
+            re.compile(rx)
+        except re.error:
+            continue
+        out.append(rx)
+    return re.compile("|".join(f"(?:{x})" for x in out), re.S) if out else None
+
+def _tree_files(root):
+    return (os.path.join(r, f) for r, _d, files in os.walk(root) for f in files)
+
+def _content_coverage(src, drive, drive_files, excludes=None):
+    """Is each SOURCE file's content on the drive? `drive` = the full hashes found there, `drive_files` = the
+    paths of its files. The rule for a source file WITHOUT a full hash (never tagged, or only edge-signed):
+    its content can't be compared, so it counts as missing unless the drive has a file of the same name and
+    size, in any folder, and each drive file answers for one source file. Only regular files are held to
+    that, and not the ones the link leaves out of the backup. `unsigned_missing` says how many of
+    `missing` came from there; `no_src_sig` is every file without a full hash."""
+    skip = _exclude_regex(excludes)
+    present = missing = no_src_sig = missing_bytes = 0
+    unsigned = {}                               # (name, size) -> how many of them the source has
     for r, _d, files in os.walk(src):
+        rel = os.path.relpath(r, src); rel = "" if rel == "." else rel + "/"
+        out = bool(skip and rel and any(skip.fullmatch(rel[:m.end()]) for m in re.finditer("/", rel)))
         for f in files:
             p = os.path.join(r, f)
             try:
@@ -1497,7 +1545,16 @@ def xattr_verify(src, dest, cap=1000000):
             except OSError:
                 s = None
             if not s or s[:1] != "F":
-                no_src_sig += 1; continue
+                no_src_sig += 1
+                if out or f == LASTBACKUP_MARKER or (skip and skip.fullmatch(rel + f)):
+                    continue
+                try:
+                    st = os.lstat(p)
+                except OSError:                 # deleted since the folder was listed
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    unsigned[(f, st.st_size)] = unsigned.get((f, st.st_size), 0) + 1
+                continue
             if s[1:] in drive:
                 present += 1
             else:
@@ -1506,28 +1563,51 @@ def xattr_verify(src, dest, cap=1000000):
                     missing_bytes += os.path.getsize(p)
                 except OSError:
                     pass
+    if unsigned:
+        for p in drive_files:
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            k = (os.path.basename(p), st.st_size)
+            if stat.S_ISREG(st.st_mode) and unsigned.get(k):
+                unsigned[k] -= 1
+    unsigned_missing = sum(unsigned.values())
+    missing += unsigned_missing
+    missing_bytes += sum(size * n for (_f, size), n in unsigned.items())
     total = present + missing
-    pct = round(present / total, 4) if total else 0.0
-    clean = missing == 0 and present > 0
-    return {"method": "xattr", "present": present, "missing": missing, "missing_bytes": missing_bytes,
-            "dest_untagged": dest_untagged, "no_src_sig": no_src_sig, "pct": pct, "clean": clean}, None
+    return {"present": present, "missing": missing, "missing_bytes": missing_bytes, "no_src_sig": no_src_sig,
+            "unsigned_missing": unsigned_missing, "pct": round(present / total, 4) if total else 0.0,
+            "clean": missing == 0 and present > 0}
+
+def xattr_verify(src, dest, excludes=None):
+    """Tier-2 CONTENT coverage with NO file reads - PATH-INDEPENDENT: is each source file's content
+    present ANYWHERE on the drive (by cached b3sig hash)? Ignores reorganization (unlike the path-based
+    census). Needs both sides tagged (an -X sync or a hash-ledger apply seeds the drive). `clean` =
+    every source file is on the drive (_content_coverage has the rule for one without a hash);
+    `missing`/`missing_bytes` = the true content gap; `dest_untagged` flags a drive that isn't hash-tagged
+    yet (=> re-sync with -X)."""
+    src = src.rstrip("/"); dest = dest.rstrip("/")
+    drive, dest_untagged = _xattr_hashset(dest)
+    cov = _content_coverage(src, drive, _tree_files(dest), excludes)
+    return dict(cov, method="xattr", dest_untagged=dest_untagged), None
 
 def _ledger_path(removable, dataset):
     slug = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{removable}-{dataset}").strip("_")
     return os.path.join(_cairn_state_dir(), f"ledger-{slug}.b3.tsv")
 
-def hash_ledger_verify(src, dest, ledger_path=None, batch=400, timeout=None):
+def hash_ledger_verify(src, dest, ledger_path=None, batch=400, timeout=None, excludes=None):
     """Tier-3 DEFINITIVE verify: BLAKE3 every file on the drive (dest) and compare to the source's
     authoritative full-hash b3sig xattr (mcz carries F<hash>). Expensive (reads all bytes) - opt-in,
     NICE-throttled. Writes a durable ledger (F<hash>\\t<relpath>) so the work is reusable. Needs
     `b3sum`. Returns (summary, err). Source sigs that are edge-sigs (Q...) can't be full-compared and
-    count as `no_src_sig`."""
+    count as `no_src_sig`; _content_coverage has the rule for those."""
     if not _have("b3sum"):
         return None, "b3sum not installed on this host - can't build a full-hash ledger"
     dest = dest.rstrip("/"); src = src.rstrip("/")
     # 1) BLAKE3 every drive file -> the drive's content SET (+ a durable ledger, reusable later).
     rels = [os.path.relpath(os.path.join(r, f), dest) for r, _d, fs in os.walk(dest) for f in fs]
-    drive = set(); lines = []
+    drive = set(); lines = []; read = []
     for i in range(0, len(rels), batch):
         chunk = rels[i:i + batch]
         rc, out, err = run(NICE + ["b3sum", "--"] + [os.path.join(dest, r) for r in chunk],
@@ -1540,7 +1620,7 @@ def hash_ledger_verify(src, dest, ledger_path=None, batch=400, timeout=None):
         for r in chunk:
             h = hmap.get(os.path.join(dest, r))
             if h:
-                drive.add(h); lines.append(f"F{h}\t{r}")
+                drive.add(h); lines.append(f"F{h}\t{r}"); read.append(r)
     if ledger_path:
         try:
             with open(ledger_path, "w") as fh:
@@ -1549,30 +1629,9 @@ def hash_ledger_verify(src, dest, ledger_path=None, batch=400, timeout=None):
             pass
     # 2) content coverage: is each SOURCE file's content on the drive (path-independent)? Source (mcz)
     #    carries authoritative F<hash> xattrs, so trust those rather than re-reading the source.
-    present = missing = no_src_sig = 0; missing_bytes = 0
-    for r, _d, files in os.walk(src):
-        for f in files:
-            p = os.path.join(r, f)
-            try:
-                s = os.getxattr(p, "user.b3sig").decode("ascii", "replace")
-            except OSError:
-                s = None
-            if not s or s[:1] != "F":
-                no_src_sig += 1; continue
-            if s[1:] in drive:
-                present += 1
-            else:
-                missing += 1
-                try:
-                    missing_bytes += os.path.getsize(p)
-                except OSError:
-                    pass
-    total = present + missing
-    pct = round(present / total, 4) if total else 0.0
-    clean = missing == 0 and present > 0
-    return {"method": "hash", "hashed": len(lines), "present": present, "missing": missing,
-            "missing_bytes": missing_bytes, "no_src_sig": no_src_sig, "pct": pct, "clean": clean,
-            "ledger": ledger_path}, None
+    #    A drive file b3sum could not read vouches for nothing.
+    cov = _content_coverage(src, drive, (os.path.join(dest, r) for r in read), excludes)
+    return dict(cov, method="hash", hashed=len(lines), ledger=ledger_path), None
 
 def _dir_children(path, cap=1000):
     """Immediate child names of a directory (the cheap structural fingerprint). None if unreadable."""

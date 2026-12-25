@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS intents (
   target_id     INTEGER REFERENCES targets(id),
   action        TEXT NOT NULL,          -- snapshot | sync | scrub | restore
   opts          TEXT,                   -- JSON action options, e.g. {"create_snapshot": true}
-  state         TEXT NOT NULL DEFAULT 'pending', -- pending|claimed|running|done|failed|stalled
+  state         TEXT NOT NULL DEFAULT 'pending', -- pending|claimed|done|failed|stalled|canceled
   requested_by  TEXT,
   created_ts    INTEGER NOT NULL,
   claimed_ts    INTEGER,

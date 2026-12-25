@@ -526,7 +526,8 @@ The API sends every alert; agents hold no mail or push credentials. Settings liv
 - **Silent agents:** an agent that stops reporting raises WARN after 3 missed intervals (at least
   10 minutes) and CRIT after 8 (at least 20 minutes). Tune with `CAIRN_AGENT_STALE_FACTOR`,
   `CAIRN_AGENT_MISS_FACTOR` and `CAIRN_AGENT_STALE_FLOOR`.
-- **Action results:** a failed action alerts as CRIT; a finished one is an INFO notice.
+- **Action results:** a failed action alerts as CRIT; a finished one is an INFO notice. One that waited
+  over `CAIRN_INTENT_TTL_H` (24 h) for its agent is dropped with a WARN and never runs.
 
 ## The log
 
