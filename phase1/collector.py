@@ -1530,7 +1530,7 @@ def _content_coverage(src, drive, drive_files, excludes=None):
     paths of its files. The rule for a source file WITHOUT a full hash (never tagged, or only edge-signed):
     its content can't be compared, so it counts as missing unless the drive has a file of the same name and
     size, in any folder, and each drive file answers for one source file. Only regular files are held to
-    that, and not the ones the link leaves out of the backup. `unsigned_missing` says how many of
+    that. The ones the link leaves out of the backup count nowhere, hashed or not. `unsigned_missing` says how many of
     `missing` came from there; `no_src_sig` is every file without a full hash."""
     skip = _exclude_regex(excludes)
     present = missing = no_src_sig = missing_bytes = 0
@@ -1555,6 +1555,8 @@ def _content_coverage(src, drive, drive_files, excludes=None):
                 if stat.S_ISREG(st.st_mode):
                     unsigned[(f, st.st_size)] = unsigned.get((f, st.st_size), 0) + 1
                 continue
+            if out or (skip and skip.fullmatch(rel + f)):
+                continue                        # left out of the backup: neither present nor missing
             if s[1:] in drive:
                 present += 1
             else:

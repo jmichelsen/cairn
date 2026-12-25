@@ -678,6 +678,25 @@ def test_xattr_verify_content_present_ignores_path(tmp_path):
     assert res["clean"] is True and res["pct"] == 1.0 and res["present"] == 1 and res["missing"] == 0
 
 
+def test_xattr_verify_excludes_apply_to_hashed_files(tmp_path):
+    import os
+    import pytest
+    src = tmp_path / "s"; dst = tmp_path / "d"; os.makedirs(src / "cache"); os.makedirs(dst)
+    (src / "keep").write_text("k"); (src / "cache" / "big").write_text("b"); (src / "x.tmp").write_text("t")
+    (dst / "keep").write_text("k")
+    try:
+        os.setxattr(str(src / "keep"), "user.b3sig", b"Fkkk")
+        os.setxattr(str(dst / "keep"), "user.b3sig", b"Fkkk")
+        os.setxattr(str(src / "cache" / "big"), "user.b3sig", b"Fbbb")
+        os.setxattr(str(src / "x.tmp"), "user.b3sig", b"Fttt")
+    except OSError:
+        pytest.skip("filesystem does not support user xattrs")
+    res, _ = collector.xattr_verify(str(src), str(dst))
+    assert res["missing"] == 2 and res["clean"] is False
+    res, _ = collector.xattr_verify(str(src), str(dst), excludes=["cache/", "*.tmp"])
+    assert res["missing"] == 0 and res["present"] == 1 and res["clean"] is True
+
+
 # ---- removable phase (c): full-hash ledger tier-3 ---------------------------------------------
 def test_hash_ledger_verify_compares_to_source_sig(tmp_path, monkeypatch):
     import os
