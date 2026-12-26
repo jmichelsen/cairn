@@ -25,7 +25,7 @@ from test_notify_routing import _env as _notify_env, _run as _notify  # noqa: E4
 
 ADMIN = {"X-Backup-Token": os.environ["CAIRN_ADMIN_TOKEN"]}
 H12 = 43200
-needs_rsync = pytest.mark.skipif(not shutil.which("rsync"), reason="needs rsync")
+needs_rsync = pytest.mark.skipif(not shutil.which("rsync") and not os.environ.get("CAIRN_CI"), reason="needs rsync")
 
 
 class Server:
