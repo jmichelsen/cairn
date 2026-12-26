@@ -1725,6 +1725,15 @@ except ValueError:
     DB_BACKUP_HOUR = None
 DB_BACKUP_KEEP = max(1, int(os.environ.get("CAIRN_DB_BACKUP_KEEP", "3") or 3))
 
+# The last nightly copy that was skipped or failed, shown by fleet_doctor until a later run succeeds
+# (or finds today's copy already there). In memory only: the loop retries every 5 minutes, so a
+# restart re-learns it. {"ts", "problem"} or None.
+_DB_BACKUP_PROBLEM = None
+
+def _db_backup_note(problem):
+    global _DB_BACKUP_PROBLEM
+    _DB_BACKUP_PROBLEM = {"ts": int(time.time()), "problem": problem} if problem else None
+
 def _db_backup_once(force=False):
     """Write today's snapshot if it isn't there yet. Returns the path written, or None.
     Skips (and says why) when free space is under twice the database size, so a backup can
@@ -1737,6 +1746,7 @@ def _db_backup_once(force=False):
     today = time.strftime("%Y-%m-%d", nowt)
     dest = os.path.join(DB_BACKUP_DIR, f"cairn-{today}.db")
     if os.path.exists(dest):
+        _db_backup_note(None)
         return None
     os.makedirs(DB_BACKUP_DIR, exist_ok=True)
     need = 2 * os.path.getsize(DB)
@@ -1744,6 +1754,7 @@ def _db_backup_once(force=False):
     free = st.f_bavail * st.f_frsize
     if free < need:
         print(f"[db-backup] SKIPPED: {free >> 20} MiB free, need {need >> 20} MiB", flush=True)
+        _db_backup_note(f"tonight's database copy was skipped: {free >> 20} MiB free, needs {need >> 20} MiB")
         return None
     tmp = dest + ".tmp"
     if os.path.exists(tmp):
@@ -1762,8 +1773,10 @@ def _db_backup_once(force=False):
     if ok != "ok":
         os.remove(tmp)
         print(f"[db-backup] FAILED quick_check on the snapshot: {ok}", flush=True)
+        _db_backup_note(f"tonight's database copy failed its integrity check: {ok}")
         return None
     os.replace(tmp, dest)
+    _db_backup_note(None)
     snaps = sorted(f for f in os.listdir(DB_BACKUP_DIR) if f.startswith("cairn-") and f.endswith(".db"))
     for old in snaps[:-DB_BACKUP_KEEP]:
         os.remove(os.path.join(DB_BACKUP_DIR, old))
@@ -1784,6 +1797,7 @@ def _start_db_backup_task():
                 await loop.run_in_executor(None, applog.in_job("db-backup")(_db_backup_once))
             except Exception as e:
                 print(f"[db-backup] loop error: {e}", flush=True)
+                _db_backup_note(f"the nightly database copy errored: {_one_line(str(e))[:200]}")
             await asyncio.sleep(300)
     asyncio.get_event_loop().create_task(_loop())
     print(f"[db-backup] nightly snapshot at {DB_BACKUP_HOUR:02d}:00 local -> {DB_BACKUP_DIR} "
@@ -1988,6 +2002,10 @@ def fleet_doctor(conn, now=None):
             add("WARN", r.get("agent"), r["name"], f"'{r['name']}': ZFS permission missing (" +
                 ", ".join(f"{x['perms'] if isinstance(x['perms'], str) else ','.join(x['perms'])} on {x['dataset']}" for x in pm) + ")",
                 f"on '{r.get('agent')}': phase1/zfs-perms.py --apply")
+    if _DB_BACKUP_PROBLEM:
+        add("WARN", None, None, _DB_BACKUP_PROBLEM["problem"],
+            f"free space on the server's database backup folder ({DB_BACKUP_DIR}), or check the log's db-backup job",
+            "db-backup")
     order = {"CRIT": 0, "WARN": 1, "INFO": 2}
     out.sort(key=lambda f: (order.get(f["severity"], 3), f["agent"] or "", f["target"] or ""))
     return out
