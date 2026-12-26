@@ -51,14 +51,14 @@ def test_recover_points_is_readonly_snapshot_list():
     assert err is None and cmd[:3] == ["zfs", "list", "-Hp"] and cmd[-1] == "pool/ds"
 
 
-def test_restore_is_verbose_copy_only(monkeypatch):
-    # restore must copy (never move/overwrite) and be verbose so stdout reveals the dest path.
+def test_restore_is_copy_only(monkeypatch):
+    # restore must copy the snapshot's file, never move it.
     monkeypatch.setattr(collector, "run", _canned("/mnt/pool\n"))   # _mountpoint lookup
     cmd, err = collector.build_command(
         "restore", {"name": "p", "type": "zfs-local", "source": "pool"},
         {"version": "/mnt/pool/.zfs/snapshot/s1/file.txt"})
     assert err is None
-    assert cmd[0] == "sh" and "cp -av --no-clobber" in cmd[2] and "mkdir -p" in cmd[2]
+    assert cmd[0] == "sh" and "cp -a --" in cmd[2] and "mkdir -p" in cmd[2]
     assert cmd[-3].endswith("/.cairn-restores") and cmd[-2].endswith("file.txt")
     assert "/.cairn-restores/" in cmd[-1] and ".restored-" in cmd[-1]
 

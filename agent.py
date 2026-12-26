@@ -188,11 +188,13 @@ def _jobs_save(d):
         with open(p + ".tmp", "w") as f:
             json.dump(d, f)
         os.replace(p + ".tmp", p)
+        return True
     except OSError as e:
-        print(f"  could not write {_jobs_path()}: {e}. A backup started now would not be reported")
+        print(f"  could not write {_jobs_path()}: {e}")
+        return False
 
 def _jobs_add(iid, rec):
-    d = _jobs_load(); d[str(iid)] = rec; _jobs_save(d)
+    d = _jobs_load(); d[str(iid)] = rec; return _jobs_save(d)
 
 def _jobs_del(iid):
     d = _jobs_load()
@@ -398,7 +400,17 @@ def _backup_script(t, jobs, skipped_enc, opts, jcur):
     and an error can quote a folder, so everything printed goes through say(), as one quoted word."""
     q = C.shlex.quote
     say = lambda text: f"printf '%s\\n' {q(text)}"     # not echo: sh's echo rewrites backslashes
-    sl = ['ok=1']; ds_stamps = []
+    # bad: say what failed, and keep it for the end: only the end of the output is reported, and the next
+    # dataset's hours of progress come after it.
+    sl = ['ok=1; failed=', """bad() { ok=0; printf '%s\\n' "$1"; failed="$failed$1\n"; }"""]; ds_stamps = []
+    bad = lambda text: f"bad {q(text)}"
+    # The drive as it is now. Once it is unplugged or unmounted, its mountpoint is a plain folder on this
+    # host's own disk, and a copy would go there and count as a backup.
+    try:
+        gone = f'[ "$(stat -L -c %d {q(t["mount"])} 2>/dev/null)" != {os.stat(t["mount"]).st_dev} ]'
+    except (OSError, KeyError, TypeError):
+        gone = "true"
+    errs = jcur + ".err"
     _pre = C.hook_shell(t, "pre", "backup-now")
     _post_skip = C.hook_shell(t, "post", "backup-now", "skipped")
     if _pre:   # a failed pre_cmd skips the copy; post_cmd still runs to release what pre held
@@ -409,10 +421,10 @@ def _backup_script(t, jobs, skipped_enc, opts, jcur):
     for ds, jt, have_src in jobs:
         label = ds or "source"
         if not have_src:
-            sl.append(say(f"{label}: FAIL ({jt.get('no_source') or NO_SOURCE})") + "; ok=0"); continue
+            sl.append(bad(f"{label}: FAIL ({jt.get('no_source') or NO_SOURCE})")); continue
         cmd, err = C.build_command("backup-now", jt, opts)
         if err:
-            sl.append(say(f"{label}: FAIL ({err})") + "; ok=0"); continue
+            sl.append(bad(f"{label}: FAIL ({err})")); continue
         dest = C._removable_dest(jt); stamp = os.path.join(dest, ".cairn-lastbackup") if dest else None
         sl.append(say(f"=== {label} ==="))
         sl.append(f'{say(label)} > {q(jcur)}')   # which dataset is copying NOW
@@ -420,16 +432,24 @@ def _backup_script(t, jobs, skipped_enc, opts, jcur):
         # copying it would stamp a fresh backup or, as a mirror, empty the drive's copy.
         src = jt.get("source")
         empty = f'[ -z "$(ls -A {q(src.rstrip("/") + "/")} 2>/dev/null | head -n 1)" ]' if src else "false"
-        sl.append(f"if {empty}; then "
-                      + say(f"{label}: FAIL (the source folder is empty or can't be read; the drive was left alone)")
-                      + "; ok=0; else")
+        sl.append(f"if {gone}; then "
+                  + bad(f"{label}: FAIL (the drive was unplugged or unmounted during the backup)"))
+        sl.append(f"elif {empty}; then "
+                  + bad(f"{label}: FAIL (the source folder is empty or can't be read; the drive was left alone)")
+                  + "; else")
         # rsync's 24 = files were deleted from the source while it copied, the rest is on the drive. That is
         # a good backup, unless they went because the whole source did (unmounted halfway).
-        sl.append(f'{C.shlex.join(cmd)}; rc=$?')
+        sl.append(f'{C.shlex.join(cmd)} 2> {q(errs)}; rc=$?; cat {q(errs)}')
         sl.append(f'if [ "$rc" = {C.RSYNC_VANISHED} ] && ! {empty}; then rc=0; '
                   + say(f"{label}: note: some files were deleted from the source during the copy; "
                         "everything else was copied") + "; fi")
-        sl.append('if [ "$rc" = 0 ]; then ' + (f"date +%s > {q(stamp)}" if stamp else ":") + "; else ok=0; fi")
+        # 1<> writes over the old date without emptying the file first: a full drive keeps the old one.
+        sl.append('if [ "$rc" = 0 ]; then ' + (f"date +%s 1<> {q(stamp)} || " + bad(
+                      f"{label}: FAIL (copied, but its date could not be written to the drive; is it full?)")
+                      if stamp else ":"))
+        sl.append(f"elif grep -q 'No space left on device' {q(errs)}; then "
+                  f'bad {q(label + ": FAIL (the drive is full): ")}"$(grep -m 1 "No space left on device" {q(errs)} | cut -c 1-300)"')
+        sl.append(f'else bad {q(label + ": FAIL (rsync exit ")}"$rc): $(grep -m 1 ^rsync {q(errs)} | cut -c 1-300)"; fi')
         if stamp and ds:
             ds_stamps.append({"name": ds, "stamp": stamp})
         sl.append("fi")
@@ -437,12 +457,15 @@ def _backup_script(t, jobs, skipped_enc, opts, jcur):
     if _post:  # always runs after the copies, told whether they succeeded
         sl.append('if [ "$ok" = 1 ]; then r=ok; else r=fail; fi')
         sl.append(f'{_post} || {{ echo "post_cmd FAILED"; ok=0; }}')
+    if len(jobs) > 1:
+        sl.append("""[ -z "$failed" ] || printf '\\nNot backed up:\\n%s' "$failed\"""")
     sl.append('[ "$ok" = 1 ]')   # the script's exit code = overall success
     return "\n".join(sl), ds_stamps
 
 def _cleanup_job(rec):
     out = rec.get("out")
-    for f in (out, (out + ".sh") if out else None, rec.get("done"), rec.get("cur")):
+    for f in (out, (out + ".sh") if out else None, rec.get("done"), rec.get("cur"),
+              (rec["cur"] + ".err") if rec.get("cur") else None):
         try:
             if f: os.remove(f)
         except OSError:
@@ -723,14 +746,16 @@ def _run_intent(cfg, tmap, it):
                     os.makedirs(jdest, exist_ok=True)
             except OSError as e:        # rsync says so in the result, and the other datasets still go
                 print(f"  could not create {jdest}: {e}")
-        pid = C.spawn_detached(script, jout, jdone)
+        # Listed before it starts: one that isn't on the list runs unseen and is never reported.
+        listed = _jobs_add(iid, {"removable": target, "out": jout, "done": jdone, "cur": jcur, "nlinks": len(jobs),
+                                 "datasets": ds_stamps, "started": int(time.time()), "log": C._removable_log_path(t)})
+        pid = C.spawn_detached(script, jout, jdone) if listed else None
         if not pid:
+            _jobs_del(iid)
             _cleanup_job({"out": jout, "done": jdone, "cur": jcur})
             _post_result(iid, {"ok": False, "output": "the backup could not be started: the agent couldn't write "
-                                                      f"its script in {sd} or run it. Nothing was copied."})
+                                                      f"its files in {sd} or run it. Nothing was copied."})
             print(f"  intent {iid} {target} backup-now -> FAIL (could not start)"); return
-        _jobs_add(iid, {"removable": target, "out": jout, "done": jdone, "cur": jcur, "nlinks": len(jobs),
-                        "datasets": ds_stamps, "started": int(time.time()), "log": C._removable_log_path(t)})
         print(f"  intent {iid} {target} backup-now -> DETACHED pid={pid} ({len(jobs)} dataset(s))")
         return   # result + stamps posted later by _reap_detached
     cmd, err = C.build_command(action, t, opts)
