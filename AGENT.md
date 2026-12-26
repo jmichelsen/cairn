@@ -248,7 +248,7 @@ Buttons per dataset target: **Snapshots / Deleted / Versions**, plus **Restore**
 | `recover-search {path}` | `httm --json --recursive <mp>/<path>` | versions of a file/dir across snapshots |
 | `recover-deleted {path?}` | `httm --deleted=only --recursive --json <mp>/<path>` | files gone from live but present in snapshots |
 | `recover-versions {path}` | enumerates files itself, then `httm --json --omit-ditto` in batches of 400 | the Versions browser; merged into a stored manifest |
-| `restore {version}` | `mkdir -p <mp>/.cairn-restores` then `cp -av --no-clobber <version> <mp>/.cairn-restores/<name>.restored-<ts>` | **copy-only**, never overwrites a live file |
+| `restore {version}` | `cp -a <version> <mp>/.cairn-restores/<name>.restored-<ts>.partial`, renamed without `.partial` once complete | **copy-only**, never overwrites a live file |
 
 httm and the folder walks run under `ionice -c3 nice -n19` when available.
 
