@@ -566,7 +566,7 @@ present, start cairn.
 
 - **Agents:** press **Update** on an outdated agent's tile (the dashboard flags agents older than
   the API), or run `./install.sh --update` on that host. It pulls the code (keeping `config/`) and
-  restarts the agent.
+  restarts the agent. If that fails, the tile says so and shows the updater's last lines.
 - **The API container:** re-running `install.sh` leaves a running API alone, so rebuild it
   yourself after pulling: `cd ~/cairn && git pull && docker compose up -d --build api`.
 - **Read-only accounts** see "X available (admin only)" as plain text instead of the Update button;

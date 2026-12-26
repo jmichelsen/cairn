@@ -16,7 +16,7 @@ Env: CAIRN_API_URL, CAIRN_API_TOKEN, CAIRN_AGENT_NAME, CAIRN_TARGETS, CAIRN_CAN_
      CAIRN_INTERVAL, CAIRN_DRYRUN(0/1), CAIRN_ACTION_TIMEOUT
 Run: agent.py [--once]
 """
-import base64, gzip, json, os, signal, socket, sys, time, urllib.request, urllib.error, urllib.parse
+import base64, gzip, json, os, re, shlex, signal, socket, sys, time, urllib.request, urllib.error, urllib.parse
 from pathlib import Path
 
 HOSTNAME = socket.gethostname().split(".")[0]   # source-server namespace for cairn/<host>/<dataset>
@@ -129,24 +129,87 @@ def do_report(cfg):
         items.append(item)
     resp = api_call("POST", "/api/v1/backup/report",
                     {"agent": NAME, "ts": int(time.time()), "can_execute": CAN_EXEC,
-                     "interval": INTERVAL, "version": VERSION, "hostname": HOSTNAME, "statuses": items}) or {}
+                     "interval": INTERVAL, "version": VERSION, "hostname": HOSTNAME, "statuses": items,
+                     "update": _update_report()}) or {}
     for x in resp.get("refused") or []:
         print(f"  NOT MONITORED: the server refused target {x.get('name')!r}: {x.get('why')}. Rename it in targets.yaml")
-    return len(items), bool(resp.get("update"))
+    return len(items), resp.get("update")
 
-def self_update():
-    """The control plane asked this agent to update. Run install.sh --update in a DETACHED cgroup
-    (systemd-run --user) so the agent restart it performs doesn't kill the updater mid-flight."""
-    import subprocess
-    script = str(HERE / "install.sh")
-    print("update requested by control plane -> launching detached updater (install.sh --update)")
+UPDATE_GIVE_UP = 3600       # an updater still going after this long hangs: call it failed, allow another
+_update_mem = {}            # the last update when it couldn't be written down
+
+def _update_path():
+    return os.path.join(C._cairn_state_dir(), "self-update.json")
+
+def _update_rec():
+    """The last update this agent was asked for: {id, from, started, out, done} or {id, error}; {} if none."""
+    if _update_mem:
+        return _update_mem
     try:
-        subprocess.Popen(["systemd-run", "--user", "--collect", "--quiet",
-                          f"--unit=cairn-self-update-{int(time.time())}", "bash", script, "--update"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except FileNotFoundError:   # no systemd-run: best-effort detached (may not survive the restart)
-        subprocess.Popen(["bash", script, "--update"], start_new_session=True,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with open(_update_path()) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    whole = isinstance(d, dict) and isinstance(d.get("id"), int) and isinstance(d.get("started"), (int, float)) \
+        and isinstance(d.get("out"), str) and isinstance(d.get("done"), str)
+    return d if whole else {}
+
+def _update_report():
+    """What became of the last update, sent with every report: {id, state, output}. The id tells the server
+    its request arrived (until then it asks again). {} = no update yet."""
+    rec = _update_rec()
+    if not rec:
+        return {}
+    age, note = time.time() - rec["started"], rec.get("error") or ""
+    if rec.get("error"):
+        state = "failed"
+    elif os.path.exists(rec["done"]) and _tail(rec["done"], 64).strip():
+        ok = _tail(rec["done"], 64).strip() == "0"
+        # exit 0 on the version it started from: there was nothing newer to fetch
+        state = "failed" if not ok else "ok" if VERSION != rec.get("from") else "unchanged"
+    elif age < 60 or (age < UPDATE_GIVE_UP and _job_running(rec)):
+        state = "running"
+    elif VERSION != rec.get("from"):
+        state = "ok"
+    else:
+        state = "failed"
+        note = "the updater is still running after an hour" if _job_running(rec) else "the updater stopped before it finished"
+    # colour codes out, and any password in a git remote's address
+    text = re.sub(r"\x1b\[[0-9;]*m", "", _tail(rec.get("out"), 4096))
+    text = re.sub(r"://[^/\s@]+@", "://", text)
+    text = "\n".join([ln.strip() for ln in text.splitlines() if ln.strip()][-8:] + ([note] if note else []))
+    return {"id": rec["id"], "state": state, "output": text[-1500:]}
+
+def self_update(req=True):
+    """The control plane asked this agent to update. Run install.sh --update detached, in its own cgroup, so
+    the agent restart it performs doesn't kill the updater mid-flight. `req` is the id of the request; the
+    server repeats it until a report carries it back, so each runs once (a server before 0.65.5 says True,
+    once). Returns True when an updater was started."""
+    global _update_mem
+    prev, now = _update_rec(), int(time.time())
+    rid = now if req is True else int(req)
+    if rid == prev.get("id"):
+        return False
+    if prev and _update_report()["state"] == "running":
+        print("update requested, but one is still running: waiting for it")
+        return False
+    out, done = (os.path.join(C._cairn_state_dir(), f"self-update-{rid}.{x}") for x in ("out", "done"))
+    rec = {"id": rid, "from": VERSION, "started": now, "out": out, "done": done}
+    print("update requested by control plane -> launching detached updater (install.sh --update)")
+    # Written down before it starts: the restarted agent has to know which request it has already done.
+    try:
+        with open(_update_path() + ".tmp", "w") as f:
+            json.dump(rec, f)
+        os.replace(_update_path() + ".tmp", _update_path())
+        _update_mem = {}
+    except OSError as e:
+        _update_mem = {"id": rid, "started": now, "error": f"the update was not started: can't write {_update_path()} ({e})"}
+        return False
+    _cleanup_job(prev)
+    if not C.spawn_detached(f"exec bash {shlex.quote(str(HERE / 'install.sh'))} --update", out, done):
+        _update_mem = {"id": rid, "started": now, "error": f"the updater could not be started (its files go in {C._cairn_state_dir()})"}
+        return False
+    return True
 
 def _dataset_paths(cfg):
     """Monitored dataset-backed targets as [{name, path, source}]: path = the live root (zfs
@@ -749,6 +812,8 @@ def _run_intent(cfg, tmap, it):
         # Listed before it starts: one that isn't on the list runs unseen and is never reported.
         listed = _jobs_add(iid, {"removable": target, "out": jout, "done": jdone, "cur": jcur, "nlinks": len(jobs),
                                  "datasets": ds_stamps, "started": int(time.time()), "log": C._removable_log_path(t)})
+        if listed:
+            C.rotate_removable_log(t)
         pid = C.spawn_detached(script, jout, jdone) if listed else None
         if not pid:
             _jobs_del(iid)
@@ -995,9 +1060,8 @@ def main():
     while True:
         try:
             n, want_update = do_report(cfg); print(f"reported {n} statuses")
-            if want_update:
-                self_update();
-                if not once: time.sleep(INTERVAL); continue   # let the detached updater restart us
+            if want_update and self_update(want_update) and not once:
+                time.sleep(INTERVAL); continue   # let the detached updater restart us
         except Exception as e:
             print(f"report failed: {e}")
         if CAN_EXEC:

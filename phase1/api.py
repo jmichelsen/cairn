@@ -640,6 +640,7 @@ def _init_db():
                                   ("agents", "report_interval", "INTEGER"),
                                   ("agents", "agent_version", "TEXT"),
                                   ("agents", "update_requested", "INTEGER DEFAULT 0"),
+                                  ("agents", "update_json", "TEXT"),
                                   ("agents", "hostname", "TEXT"),
                                   ("agents", "host_conflict", "TEXT"),
                                   ("agents", "host_conflict_ts", "INTEGER"),
@@ -966,10 +967,15 @@ def health():
             "ts": now, "version": CAIRN_VERSION}
 
 @app.get("/api/v1/backup/agents")
-def agents_view():
-    """Liveness of every enrolled agent (for the dashboard's Agents card + monitoring)."""
+def agents_view(request: Request):
+    """Liveness of every enrolled agent (for the dashboard's Agents card + monitoring). The updater's own
+    output names folders and hosts, so only an admin gets it."""
     with db() as conn:
-        return {"agents": agent_states(conn)}
+        agents = agent_states(conn)
+    if getattr(request.state, "role", None) != "admin":
+        for a in agents:
+            a.pop("update_output")
+    return {"agents": agents}
 
 @app.get("/api/v1/backup/heartbeat")
 def heartbeat_view():
@@ -985,13 +991,14 @@ def heartbeat_run():
 
 @app.post("/api/v1/backup/agents/{name}/update")
 def request_agent_update(name: str):
-    """Queue a self-update for one agent (the dashboard's per-agent Update button). Delivered once on
-    the agent's next check-in (in the report response); the agent then runs `install.sh --update`,
-    which refreshes its code and restarts it, keeping every existing setting. (auth: middleware/admin)"""
+    """Queue a self-update for one agent (the dashboard's per-agent Update button). Delivered with the
+    answer to the agent's next report, and again until a report says it arrived; the agent then runs
+    `install.sh --update`, which refreshes its code and restarts it, keeping every existing setting.
+    (auth: middleware/admin)"""
     with db() as conn:
         if not conn.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone():
             raise HTTPException(404, f"no agent '{name}'")
-        conn.execute("UPDATE agents SET update_requested=1 WHERE name=?", (name,))
+        conn.execute("UPDATE agents SET update_requested=? WHERE name=?", (int(time.time()), name))
         conn.commit()
     return {"ok": True, "agent": name, "queued": True}
 
@@ -1821,6 +1828,59 @@ def _ago_s(s):
     if s < 172800: return f"{s//3600}h"
     return f"{s//86400}d"
 
+UPDATE_STATES = ("running", "failed", "unchanged")      # what a tile says something about; "ok" shows as the version
+
+def _note_update(conn, agent, payload, was_version, now):
+    """Keep how this agent's last self-update went, and return the id of the update to ask it for (False =
+    none). An agent that sends `update` with its reports says which request it has, so a request stays until
+    then: the answer that carried it may never have arrived. An agent before 0.65.5 can't say, so it is
+    asked once, or it would update again at every report."""
+    row = conn.execute("SELECT update_requested,update_json,agent_version FROM agents WHERE name=?", (agent,)).fetchone()
+    asked, prev = int(row["update_requested"] or 0), _json_obj(row["update_json"])
+    ask = asked
+    if "update" in payload:
+        u = payload["update"] if isinstance(payload["update"], dict) else {}
+        rid, state = u.get("id"), u.get("state")
+        rid = rid if isinstance(rid, int) else 0
+        if asked and rid == asked:
+            ask = asked = 0
+        note = None
+        if rid and isinstance(state, str) and state in UPDATE_STATES:
+            same = prev.get("id") == rid and prev.get("state") == state
+            note = {"id": rid, "state": state, "ts": prev.get("ts") if same else now,
+                    "output": str(u.get("output") or "")[-1500:]}
+    else:
+        note = prev if row["agent_version"] == was_version else None
+        if asked:
+            note, asked = {"state": "sent", "ts": now}, 0
+    conn.execute("UPDATE agents SET update_requested=?, update_json=? WHERE name=?",
+                 (asked, json.dumps(note) if note else None, agent))
+    return ask or False
+
+def _json_obj(s):
+    try:
+        d = json.loads(s or "{}")
+    except ValueError:
+        return {}
+    return d if isinstance(d, dict) else {}
+
+def _update_note(asked, u, ver, due, now):
+    """One line for an outdated agent's tile on the update somebody pressed, or None."""
+    state, ago = u.get("state"), _ago(u.get("ts"))
+    if asked:
+        return "Update asked for. It starts at the agent's next check-in."
+    if state == "running":
+        return f"Updating (started {ago})."
+    if state == "failed":
+        return f"Update failed {ago}."
+    if state == "unchanged":
+        return f"The update {ago} found no newer code. Still on {ver}."
+    if state == "sent":     # an agent before 0.65.5, which can't say how it went
+        if now - (u.get("ts") or 0) < 2 * due + 300:
+            return f"Update sent {ago}."
+        return f"Update sent {ago}, but the agent is still on {ver}. Run ./install.sh --update on its host to see why."
+    return None
+
 def agent_states(conn, now=None):
     """Per-agent liveness: OK / WARN (missed a few report cycles) / CRIT (long silent).
     Threshold scales off each agent's own reported interval so a slow vault and a 120s
@@ -1828,7 +1888,8 @@ def agent_states(conn, now=None):
     now = now or int(time.time())
     out = []
     for a in conn.execute(
-            "SELECT name,can_execute,last_report_ts,report_interval,agent_version FROM agents ORDER BY name").fetchall():
+            "SELECT name,can_execute,last_report_ts,report_interval,agent_version,update_requested,update_json "
+            "FROM agents ORDER BY name").fetchall():
         due = a["report_interval"] or 120
         stale_after = max(due * AGENT_STALE_FACTOR, AGENT_STALE_FLOOR)
         miss_after = max(due * AGENT_MISS_FACTOR, AGENT_STALE_FLOOR * 2)
@@ -1836,10 +1897,13 @@ def agent_states(conn, now=None):
         age = now - last
         sev = "CRIT" if age >= miss_after else "WARN" if age >= stale_after else "OK"
         ver = a["agent_version"]
+        outdated = bool(ver and ver != CAIRN_VERSION)
+        upd = _json_obj(a["update_json"]) if outdated else {}      # up to date: nothing left to say
         out.append(dict(name=a["name"], can_execute=bool(a["can_execute"]), last_report_ts=last,
                         report_interval=due, age_s=age, severity=sev, stale_after=stale_after,
-                        version=ver, outdated=bool(ver and ver != CAIRN_VERSION),
-                        server_version=CAIRN_VERSION))
+                        version=ver, outdated=outdated, server_version=CAIRN_VERSION,
+                        update_note=_update_note(a["update_requested"], upd, ver, due, now) if outdated else None,
+                        update_output=None if a["update_requested"] else upd.get("output") or None))
     return out
 
 def _alert_key(conn, agent, name):
@@ -2133,6 +2197,7 @@ async def report(request: Request):
                            f"cairn-refused-names-{agent}", {}))
         acks = {a["target"]: a for a in conn.execute("SELECT target,sig,ts FROM acks").fetchall()}
         drills = _drill_summary(conn, agent)
+        was = conn.execute("SELECT agent_version FROM agents WHERE name=?", (agent,)).fetchone()
         conn.execute("""INSERT INTO agents(name,can_execute,last_report_ts,report_interval,agent_version,hostname)
             VALUES(?,?,?,?,?,?)
             ON CONFLICT(name) DO UPDATE SET can_execute=excluded.can_execute,
@@ -2214,12 +2279,7 @@ async def report(request: Request):
                      "(SELECT t.id FROM targets t JOIN target_retired r ON t.agent=r.agent AND t.name=r.name)")
         conn.execute("DELETE FROM status WHERE ts < ? AND target_id IN (SELECT id FROM targets WHERE agent=?)",
                      (now - 90 * DAY, agent))   # this agent's history only
-        # One-shot self-update signal: if an operator pressed Update for this agent, tell it once (in
-        # this response) and clear the flag so it doesn't loop.
-        row = conn.execute("SELECT update_requested FROM agents WHERE name=?", (agent,)).fetchone()
-        do_update = bool(row and row["update_requested"])
-        if do_update:
-            conn.execute("UPDATE agents SET update_requested=0 WHERE name=?", (agent,))
+        do_update = _note_update(conn, agent, payload, was and was["agent_version"], now)
         conn.commit()
         _reap_agents(conn, now)   # dead-man's-switch: alert on any OTHER agent gone silent
     for sev, title, body, key, kw in alerts:
@@ -4083,6 +4143,10 @@ button.scrubbtn[disabled]{opacity:.6;cursor:progress}
 .verbtn{margin-left:6px;font-size:11px;font-weight:600;color:#fff;background:var(--warn);
   border:1px solid var(--warn);border-radius:999px;padding:1px 9px;white-space:nowrap;cursor:pointer}
 .verbtn:hover{filter:brightness(1.06)}
+.updnote{margin-top:9px;font-size:12.5px;line-height:1.45;color:var(--ink)}
+.updnote pre{margin:5px 0 0;padding:7px 9px;max-height:150px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;
+  font:12px/1.45 "Roboto Mono",monospace;background:var(--rail);border:1px solid var(--line);border-radius:7px;
+  user-select:text;cursor:text}
 .drysw{display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-size:12.5px;color:var(--mut);
   border:1px solid var(--line);background:var(--surf);border-radius:9px;padding:6px 11px;user-select:none}
 .drysw input{appearance:none;-webkit-appearance:none;width:30px;height:17px;border-radius:10px;
@@ -4473,9 +4537,12 @@ async function drillNow(name, agent){
 }
 async function updateAgent(name){
   if(!(await uiConfirm('Update agent','Update agent <b>'+esc(name)+'</b> to the latest version? It fetches new code and restarts, keeping every setting.',{okText:'Update'}))) return;
-  try{ await fetch('/api/v1/backup/agents/'+encodeURIComponent(name)+'/update',{method:'POST'}); }
-  catch(e){ toast('Failed to queue update: '+e,'err'); return; }
+  try{
+    var r=await fetch('/api/v1/backup/agents/'+encodeURIComponent(name)+'/update',{method:'POST'});
+    if(!r.ok){ toast('Update not queued: HTTP '+r.status,'err'); return; }
+  }catch(e){ toast('Failed to queue update: '+e,'err'); return; }
   toast('Update queued for "'+name+'" - runs on its next check-in');
+  refreshAgents();
 }
 async function ackTarget(t, agent){
   if(!(await uiConfirm('Acknowledge','Acknowledge <b>'+esc(t)+'</b>? Silences this warning until the condition changes or 14 days pass.',{okText:'Acknowledge'}))) return;
@@ -4832,6 +4899,11 @@ async function refreshAgents(){                          // agent liveness (dead
     // agent (server bump while the page is open) gets its button on the next full reload.
     var vspan=c.querySelector('[data-ver]');
     if(vspan && a.version && !a.outdated){ vspan.textContent=a.version; }
+    var un=c.querySelector('.updnote');                 // how the last Update went
+    if(un){
+      un.hidden=!a.update_note; un.firstElementChild.textContent=a.update_note||'';
+      un.lastElementChild.hidden=!a.update_output; un.lastElementChild.textContent=a.update_output||'';
+    }
     if(a.severity!=='OK') stale++;
   });
   var cnt=document.getElementById('agentcount'); if(cnt) cnt.textContent=stale?(stale+' stale'):'';
@@ -5331,6 +5403,9 @@ def _agent_card(a, viewer=False, tab=None, active=False):
         ver_html = f'<div class=jrow><span class=jk>version</span><span class=jv data-ver>{_esc(ver)}</span></div>'
     else:
         ver_html = ""
+    note, log = a.get("update_note"), None if viewer else a.get("update_output")
+    upd_html = (f'<div class=updnote{"" if note else " hidden"}><span>{_esc(note or "")}</span>'
+                f'<pre onclick="event.stopPropagation()"{"" if log else " hidden"}>{_esc(log or "")}</pre></div>')
     cls = f"card {sev}" + (f" agenttab{' active' if active else ''}" if tab else "")
     tabattrs = f' onclick="showAgent({_js(tab)})" data-agtab="{tab}" id="ag-{tab}" role=tab' if tab else ""
     return (f'<div class="{cls}" data-a="{n}"{tabattrs}><div class="ch"><span class="cn">{n}</span>'
@@ -5339,7 +5414,7 @@ def _agent_card(a, viewer=False, tab=None, active=False):
             f'<div class=jsched><div class=jrow><span class=jk>last seen</span>'
             f'<span class=jv acls="ls">{last}</span></div>'
             f'<div class=jrow><span class=jk>reports</span><span class=jv>every {ivl}</span></div>'
-            f'{ver_html}</div></div>')
+            f'{ver_html}</div>{upd_html}</div>')
 
 SMART_TREND_COUNTERS = (("realloc", "reallocated (5)"), ("pending", "pending (197)"),
                         ("offline_unc", "offline uncorrectable (198)"), ("crc", "CRC/link (199)"),

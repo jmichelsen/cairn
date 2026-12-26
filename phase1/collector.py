@@ -1237,6 +1237,18 @@ def _removable_log_path(t):
     slug = re.sub(r"[^A-Za-z0-9_.-]", "_", str(t.get("name", "x")))
     return os.path.join(_cairn_state_dir(), f"removable-{slug}.rsync.log")
 
+RSYNC_LOG_MAX = 10_000_000      # bytes; about 100,000 copied files
+
+def rotate_removable_log(t):
+    """Before a backup starts: set a drive's rsync log aside as `.1` once it is over RSYNC_LOG_MAX, replacing
+    the one before it. Never stops a backup."""
+    p = _removable_log_path(t)
+    try:
+        if os.path.getsize(p) > RSYNC_LOG_MAX:
+            os.replace(p, p + ".1")
+    except OSError:
+        pass
+
 def removable_probe(t):
     """Locate the drive by a STABLE id (fs UUID or /dev/disk/by-id, never /dev/sdX) and read its mount.
     Returns dict(attached, mounted, ro, mount, dev). No root needed."""
