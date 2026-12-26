@@ -213,7 +213,13 @@ restarts and updates; the agent streams rsync progress to the Activity pane and 
 when the job finishes (or gives up on it after 12 h with no result).
 
 **Self-update.** The **Update** button on an agent tile tells that agent, at its next report, to
-run `install.sh --update` in its own transient unit: pull the code, keep `config/`, restart.
+run `install.sh --update` in its own transient unit: pull the code, keep `config/`, restart. The server
+repeats the request until a report says it arrived. If the update fails, or finds no newer code, the
+tile says so and shows the updater's last lines (agents from 0.65.5; admins only).
+
+**rsync log.** Every real drive backup adds to `removable-<drive>.rsync.log` in the agent's state folder
+(`~/.local/state/cairn`). Over 10 MB it is set aside as `.1` when the next backup starts, replacing the
+previous `.1`.
 
 ## Dry-run
 

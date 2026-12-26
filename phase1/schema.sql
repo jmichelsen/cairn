@@ -86,7 +86,8 @@ CREATE TABLE IF NOT EXISTS agents (
   last_report_ts INTEGER,
   report_interval INTEGER,
   agent_version   TEXT,             -- the cairn version this agent is running (from its VERSION file)
-  update_requested INTEGER DEFAULT 0 -- operator asked this agent to self-update; sent once on next report
+  update_requested INTEGER DEFAULT 0, -- when an operator asked this agent to self-update; sent with every report's answer until the agent has it
+  update_json     TEXT              -- how the last self-update went, as the agent tells it: {id, state, ts, output}
 );
 
 -- Auth credentials, HASH-AT-REST: only sha256(secret) is stored, never the secret.

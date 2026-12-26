@@ -11,6 +11,7 @@ import applog
 COLUMNS = {
     "acks": {"target", "sig", "ts", "note"},
     "agents": {"name", "can_execute", "last_report_ts", "report_interval", "agent_version", "update_requested",
+               "update_json",
                "hostname", "host_conflict", "host_conflict_ts"},
     "auth_tokens": {"role", "kind", "label", "parent", "expires_ts", "created_ts", "last_used_ts", "active"},
     "ci_status": {"name", "status", "ref", "url", "updated_ts"},
