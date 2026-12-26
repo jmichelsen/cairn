@@ -1749,6 +1749,9 @@ def _db_backup_once(force=False):
         _db_backup_note(None)
         return None
     os.makedirs(DB_BACKUP_DIR, exist_ok=True)
+    for f in os.listdir(DB_BACKUP_DIR):     # what a copy cut short left behind, whatever day it was
+        if re.fullmatch(r"cairn-\d{4}-\d\d-\d\d\.db\.tmp(-journal)?", f):
+            os.remove(os.path.join(DB_BACKUP_DIR, f))
     need = 2 * os.path.getsize(DB)
     st = os.statvfs(DB_BACKUP_DIR)
     free = st.f_bavail * st.f_frsize
@@ -1757,12 +1760,15 @@ def _db_backup_once(force=False):
         _db_backup_note(f"tonight's database copy was skipped: {free >> 20} MiB free, needs {need >> 20} MiB")
         return None
     tmp = dest + ".tmp"
-    if os.path.exists(tmp):
-        os.remove(tmp)
     t0 = time.time()
     conn = sqlite3.connect(DB, timeout=60)
     try:
         conn.execute("VACUUM INTO ?", (tmp,))
+    except sqlite3.Error:       # the disk filled up: don't let half a copy keep it full
+        for f in (tmp, tmp + "-journal"):
+            if os.path.exists(f):
+                os.remove(f)
+        raise
     finally:
         conn.close()
     chk = sqlite3.connect(tmp)

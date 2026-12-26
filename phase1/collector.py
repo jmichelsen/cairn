@@ -346,12 +346,23 @@ def pool_baseline(pool):
     except (OSError, ValueError):
         return {}
 
-def pool_write_baseline(pool, b):
+def _write_state(path, data):
+    """Replace one of the agent's own notes whole or not at all: writing over it in place would leave it
+    empty when the disk is full, and what it said would be forgotten."""
+    tmp = path + ".tmp"
     try:
-        with open(_pool_baseline_path(pool), "w") as f:
-            json.dump(b, f)
-    except OSError:
-        pass
+        with open(tmp, "w") as f:
+            f.write(json.dumps(data))
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f"could not write {path}: {e}")
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+def pool_write_baseline(pool, b):
+    _write_state(_pool_baseline_path(pool), b)
 
 def pool_error_counts(pool):
     """The pool's current error state, in the shape a baseline stores."""
@@ -425,11 +436,7 @@ def pool_error_files(pool, now, active):
     if lines:
         items = summarize_error_files(lines)
         rec = {"ts": int(now), "entries": len(lines), "files": len(items), "items": items[:20]}
-        try:
-            with open(path, "w") as f:
-                json.dump(rec, f)
-        except OSError:
-            pass
+        _write_state(path, rec)
         return dict(rec, current=True)
     try:
         with open(path) as f:
@@ -1170,11 +1177,7 @@ def removable_state(t):
 
 def removable_write_state(t, **kw):
     s = removable_state(t); s.update(kw)
-    try:
-        with open(_removable_state_path(t), "w") as f:
-            json.dump(s, f)
-    except OSError:
-        pass
+    _write_state(_removable_state_path(t), s)
 
 def name_error(name, shell=False):
     """Why a NEW target name is not acceptable, or None: quotes and control characters (line breaks
@@ -2945,6 +2948,29 @@ def run_hooked(t, action, cmd, timeout):
             parts.append("post_cmd failed")
     return rc, "\n".join(x for x in parts if x)
 
+# Restore $2 into the folder $1 as $3 (or $3-2, -3... when that name is taken: two files of one name can be
+# restored in the same second). The version is looked for before the folder is made, because on an unmounted
+# dataset that folder would land in the bare mountpoint. The copy gets its name once it is complete, so one
+# cut short by a full disk can't pass for the real file; `timeout` ends it before the agent gives up on this
+# shell, which would leave cp running. stdout is "'<src>' -> '<dest>'", which the dashboard reads.
+_RESTORE_SH = """
+[ -e "$2" ] || [ -L "$2" ] || { echo "$2 is not there (is the dataset mounted, and the snapshot still kept?)" >&2; exit 1; }
+mkdir -p -- "$1" || exit 1
+d=$3; n=1
+while [ -e "$d" ] || [ -L "$d" ] || [ -e "$d.partial" ] || [ -L "$d.partial" ]; do n=$((n+1)); d=$3-$n; done
+if timeout -k 10 %d cp -a -- "$2" "$d.partial" && mv -T -- "$d.partial" "$d"; then
+  printf "'%%s' -> '%%s'\\n" "$2" "$d"
+else
+  if [ -d "$d.partial" ] && [ ! -L "$d.partial" ]; then
+    echo "The restore did not finish. What was copied is in $d.partial" >&2
+  else
+    rm -f -- "$d.partial"
+    echo "The restore did not finish. Nothing was kept" >&2
+  fi
+  exit 1
+fi
+"""
+
 def build_command(action, t, opts=None):
     """Map (action, target) -> argv from the TRUSTED local target config. Never from the wire.
     Returns (argv|None, error|None). The action allowlist for the agent's executor."""
@@ -3078,19 +3104,24 @@ def build_command(action, t, opts=None):
         if action == "restore":
             # copy a chosen snapshot version to a staging dir; NEVER overwrite a live file.
             version = opts.get("version") or ""     # absolute path inside .zfs/snapshot/...
-            rp, err = _validate_under(version, mp)
+            # Only the folder is resolved: a version that is itself a link is restored as that link, not as
+            # the file it points to, which may be today's live one.
+            vdir, vname = os.path.split(version.rstrip("/"))
+            rp, err = _validate_under(vdir, mp)
+            if not err and vname in ("", ".", ".."):
+                err = "not a file or folder"
             if err:
                 return None, f"bad version path: {err}"
+            rp = os.path.join(rp, vname)
             # dest (API-only; the dashboard always uses the default) must stay inside the dataset too.
             staging = opts.get("dest") or os.path.join(mp, ".cairn-restores")
             sp, err = _validate_under(staging, mp)
             if err:
                 return None, f"bad restore dest: {err}"
-            dest = os.path.join(sp, os.path.basename(rp) + f".restored-{time.strftime('%Y%m%dT%H%M%S')}")
-            # mkdir first: nothing else creates the staging dir. Paths go in as positional args, never
-            # interpolated into the script. -v so stdout carries "'<src>' -> '<dest>'" for the UI.
-            return ["sh", "-c", 'mkdir -p -- "$1" && exec cp -av --no-clobber -- "$2" "$3"',
-                    "cairn-restore", sp, rp, dest], None
+            dest = os.path.join(sp, vname + f".restored-{time.strftime('%Y%m%dT%H%M%S')}")
+            # Paths go in as positional args, never interpolated into the script.
+            limit = max(60, int(os.environ.get("CAIRN_ACTION_TIMEOUT", "7200")) - 60)
+            return ["sh", "-c", _RESTORE_SH % limit, "cairn-restore", sp, rp, dest], None
     return None, f"unknown action '{action}'"
 
 def build_dryrun(action, t, opts=None):

@@ -130,7 +130,7 @@ HOSTILE = ["$(touch PWNED)", "`touch PWNED`", '"; touch PWNED; echo "', "'; touc
 
 def _run_script(tmp_path, jobs, skipped=()):
     import subprocess
-    text, stamps = agent._backup_script({"name": "usb", "type": "removable"}, jobs, list(skipped), {},
+    text, stamps = agent._backup_script({"name": "usb", "type": "removable", "mount": str(tmp_path)}, jobs, list(skipped), {},
                                         str(tmp_path / "cur"))
     p = subprocess.run(["sh", "-c", text], cwd=tmp_path, capture_output=True, text=True, timeout=20)
     assert not (tmp_path / "PWNED").exists(), text

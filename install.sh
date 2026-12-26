@@ -305,24 +305,48 @@ split_vault_port
 detect_pkg
 
 # ---------------- update: a fast, role-agnostic path that skips preflight entirely ----------------
+code_runs() {   # is all the code the agent loads in folder $1, and does this box's Python parse it?
+  python3 - "$1" <<'PY'
+import sys
+for f in ("agent.py", "phase1/collector.py", "phase1/drill.py", "phase1/sanoid_parser.py"):
+    f = sys.argv[1] + "/" + f
+    try:
+        compile(open(f, encoding="utf-8").read(), f, "exec")
+    except (OSError, SyntaxError, ValueError) as e:
+        sys.exit(f"   {f}: {e}")
+PY
+}
 self_update_code() {
   # Refresh the code in $HERE, NEVER touching config/ (user settings). git pull for a checkout, else a
-  # GitHub tarball for an rsync-provisioned copy (e.g. a vault). Best-effort: warn, never die.
-  local url="${CAIRN_REPO_URL:-https://github.com/jmichelsen/cairn}"
+  # GitHub tarball for an rsync-provisioned copy (e.g. a vault). Returns 1, with a warning, when the new
+  # code isn't in place.
+  local url="${CAIRN_REPO_URL:-https://github.com/jmichelsen/cairn}" out
   if [ -d "$HERE/.git" ]; then
     say "Updating code (git) in $HERE"
-    if git -C "$HERE" pull --ff-only >/dev/null 2>&1; then
+    if out="$(git -C "$HERE" pull --ff-only 2>&1)"; then
       ok "code updated to $(git -C "$HERE" rev-parse --short HEAD 2>/dev/null)"
-    else warn "git pull --ff-only failed (local changes or diverged) - code NOT updated; resolve by hand"; fi
+    else
+      warn "git pull --ff-only failed (local changes, diverged, no network or a full disk) - resolve by hand:"
+      printf '%s\n' "$out" | tail -5; return 1
+    fi
   else
     say "Updating code (tarball) from $url"
-    command -v curl >/dev/null 2>&1 || { warn "curl missing - cannot fetch update"; return 0; }
-    local tb; tb="$(mktemp -d)"
-    if curl -fsSL "$url/archive/refs/heads/main.tar.gz" -o "$tb/c.tgz" \
-       && tar -xzf "$tb/c.tgz" -C "$HERE" --strip-components=1 --exclude='*/config'; then
-      ok "code updated from tarball (config preserved)"
-    else warn "couldn't fetch/apply $url tarball - code NOT updated"; fi
+    command -v curl >/dev/null 2>&1 || { warn "curl missing - cannot fetch update"; return 1; }
+    # Unpacked beside the running code and moved in only when all of it is there and parses: unpacking over
+    # it on a full disk leaves an agent that can't start. A move within one filesystem needs no more space.
+    local tb new f rc=0
+    tb="$(mktemp -d "$HERE/.update.XXXXXX")" || { warn "can't write to $HERE - code NOT updated"; return 1; }
+    new="$tb/new"
+    if mkdir "$new" && curl -fsSL "$url/archive/refs/heads/main.tar.gz" -o "$tb/c.tgz" \
+       && tar -xzf "$tb/c.tgz" -C "$new" --strip-components=1 --exclude='*/config' && code_runs "$new"; then
+      while IFS= read -r -d '' f; do
+        mkdir -p "$HERE/$(dirname "$f")" && mv -fT "$new/$f" "$HERE/$f" || { rc=1; break; }
+      done < <(cd "$new" && find . ! -type d -print0)
+      if [ "$rc" = 0 ]; then ok "code updated from tarball (config preserved)"
+      else warn "couldn't put $f in place - the code in $HERE is part old, part new: run this again"; fi
+    else warn "couldn't fetch/unpack $url tarball - code NOT updated"; rc=1; fi
     rm -rf "$tb"
+    [ "$rc" = 0 ] || return 1
   fi
   # Ensure the executable bit on scripts systemd/ssh invoke DIRECTLY (a tarball carries git's mode, so
   # a script committed 0644 would land non-runnable and e.g. cairn-pull.service would fail to exec it).
@@ -334,7 +358,9 @@ update_agent() {
   local unit="$HOME/.config/systemd/user/cairn-agent.service"
   [ -f "$unit" ] || die "no agent unit at $unit - run a full install first (this flag only updates an existing agent)"
   local was; was="$(cat "$HERE/VERSION" 2>/dev/null || echo '?')"
-  self_update_code
+  # The running agent has the old code in memory, so while the new code isn't right, leave it running.
+  self_update_code || die "the agent was not updated and not restarted: it is still running $was"
+  code_runs "$HERE" || die "the code in $HERE does not run on this box: the agent was not restarted and is still running $was"
   systemctl --user daemon-reload
   systemctl --user restart cairn-agent.service
   sleep 3
