@@ -1342,16 +1342,19 @@ def coverage_gap():
             gaps.append(dict(name=r["name"], gap="replication stale/broken", severity="CRIT"))
     return {"gaps": gaps}
 
-def _timeline_grid(days, per_agent):
-    """Worst severity per target per day. per_agent keys by "agent/name" so two agents' same-named
-    targets stay apart; otherwise by bare name (what the dashboard heatmap looks up)."""
+def _timeline_key(r):
+    """Names a target as agent/name, so two agents' same-named targets stay apart."""
+    return f"{r['agent']}/{r['name']}" if r["agent"] else r["name"]
+
+def _timeline_grid(days):
+    """Worst severity per target (see _timeline_key) per day."""
     since = int(time.time()) - days * DAY
     with db() as conn:
         q = """SELECT t.name, t.agent, s.ts, s.severity FROM status s JOIN targets t ON t.id=s.target_id
                WHERE s.ts>=? ORDER BY t.agent, t.name, s.ts"""
         grid = {}
         for r in conn.execute(q, (since,)):
-            key = f"{r['agent']}/{r['name']}" if per_agent and r["agent"] else r["name"]
+            key = _timeline_key(r)
             day = time.strftime("%Y-%m-%d", time.localtime(r["ts"]))
             cell = grid.setdefault(key, {}).setdefault(day, "OK")
             if SEV_ORDER.get(r["severity"], 9) < SEV_ORDER.get(cell, 9):
@@ -1360,7 +1363,7 @@ def _timeline_grid(days, per_agent):
 
 @app.get("/api/v1/backup/timeline")
 def timeline(days: int = 14):
-    return {"days": days, "grid": _timeline_grid(days, True)}
+    return {"days": days, "grid": _timeline_grid(days)}
 
 # ---------------- control plane: agents report status + poll intents (token-authed) ----------------
 # The API never touches ZFS/borg/disks. Agents (local + remote) do all host work and talk HTTP.
@@ -6432,19 +6435,22 @@ def _card(r, can_act, viewer=False, cid=""):
             f'{_aide_html(r, can_act, viewer)}{_pool_errors_html(r, viewer)}{ack_html}{_acts(r, can_act, viewer)}{_removable_links_html(r, viewer)}'
             f'{hist_html}{log_html}{hide_html}</div>')
 
-def _heatmap(order_names):
-    """14-day worst-severity-per-day grid, aligned to the card order."""
-    grid = _timeline_grid(14, False)
+def _heatmap(rows):
+    """14-day worst-severity-per-day grid, aligned to the card order. A name that two agents share
+    gets its agent added, so its rows can be told apart."""
+    grid = _timeline_grid(14)
+    names = [r["name"] for r in rows]
     days = [time.strftime("%Y-%m-%d", time.localtime(time.time() - i * DAY)) for i in range(13, -1, -1)]
     out = ""
-    for name in order_names:
-        g = grid.get(name, {})
+    for r in rows:
+        g = grid.get(_timeline_key(r), {})
+        label = f"{r['name']} ({r['agent']})" if r["agent"] and names.count(r["name"]) > 1 else r["name"]
         cells = ""
         for dstr in days:
             sev = g.get(dstr)
             cls = SEVCLS.get(sev, "") if sev else ""
             cells += f'<td><div class="c {cls}" data-tip="{dstr}: {sev or "no data"}"></div></td>'
-        out += f'<tr><td class="hname">{_esc(name)}</td>{cells}</tr>'
+        out += f'<tr><td class="hname">{_esc(label)}</td>{cells}</tr>'
     return out, f"{days[0]} → {days[-1]}"
 
 def _hero_steel(rows, h, gpct, glabel):
@@ -6712,8 +6718,6 @@ def index(request: Request):
             'agent enrolls (see AGENT.md) it reads this host\'s ZFS / borg / backupninja and fills in '
             'the dashboard within one poll interval - nothing is wrong, it is just starting up.</p></div>')
 
-    order_names = [r["name"] for r in rows]   # rows already sorted into card order by _live_model
-
     pools = [r for r in rows if r["type"] == "zfs-local" and r.get("pool_cap_pct") is not None]
     if pools:
         bp = max(pools, key=lambda r: r["pool_cap_pct"])
@@ -6730,7 +6734,7 @@ def index(request: Request):
         gaps_html = ('<div class=gap><span class=d style="background:var(--ok)"></span>'
                      '<div><b>No gaps</b><small>everything snapshotted &amp; replicating</small></div></div>')
 
-    heat_rows, heat_span = _heatmap(order_names)
+    heat_rows, heat_span = _heatmap(rows)   # rows already sorted into card order by _live_model
 
     # Per-agent TABS: each agent's liveness card doubles as a tab; its pane holds that agent's own
     # targets (grouped by type into collapsible sections) PLUS the replication pairs it participates in.
